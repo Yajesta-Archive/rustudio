@@ -2676,10 +2676,9 @@ impl Game {
     ) -> bool {
         // GUIs over the 3D view: ScreenGuis (the player's while playing,
         // StarterGui's while editing), SurfaceGuis and BillboardGuis.
-        // Effects share these batches with world GUIs. Clear every frame,
-        // including when Show UI / RUSTUDIO_NO_GUI skips Gui::draw; otherwise
-        // live particles and beams accumulate all previous frames' geometry.
-        self.gui.world_batches.clear();
+        // Gui::draw rewrites the world GUI batches each frame (keeping a still
+        // frame's SurfaceGui triangles); they are dropped below when Show UI /
+        // RUSTUDIO_NO_GUI skips it.
         self.gui.begin_vram_frame();
         let playing = self.play.is_some();
         self.gui.pointer_override = self.lock_center_held().then(|| rect.center());
@@ -2781,6 +2780,8 @@ impl Game {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                     }
                 }
+            } else {
+                gui.clear_world_batches();
             }
         }
         let touch_mode = self.touch_mode();
@@ -2968,7 +2969,7 @@ impl Game {
             let _g = rustudio_core::bench::scope("gui_world_pass");
             // The same tone curve rule as the 3D view (lighting::tone_curve_on).
             let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
-            r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, self.effects.drawn(), curve);
+            r.draw_world_gui(rs, ctx.font_texture_update(), self.gui.world_batches(), self.effects.drawn(), curve);
             // The post chain over the scene and its effects, on to the
             // render thread with the rest of the frame's commands.
             r.finish_frame(rs);
@@ -4482,5 +4483,52 @@ mod sky_turn_tests {
                 .is_some_and(|d| !d.is_empty()),
             "terrain water must survive a full scene rebuild on the same document"
         );
+    }
+}
+
+#[cfg(test)]
+mod view_gui_tests {
+    use super::*;
+    use rbx_dom_weak::types::{CFrame, Enum, Matrix3, UDim, UDim2, Vector3};
+    use rbx_dom_weak::InstanceBuilder;
+
+    /// With Show UI off (or RUSTUDIO_NO_GUI) the view skips Gui::draw, which
+    /// keeps the world GUI triangles from frame to frame, so the view has to
+    /// drop them itself: else the renderer keeps drawing the SurfaceGuis of
+    /// the last frame the UI was shown.
+    #[test]
+    fn hidden_ui_drops_world_gui_triangles() {
+        if std::env::var_os("RUSTUDIO_NO_GUI").is_some() {
+            return;
+        }
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().expect("workspace");
+        let board = game.doc.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(12.0, 8.0, 1.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())));
+        let sg = game.doc.insert(board, InstanceBuilder::new("SurfaceGui")
+            .with_property("SizingMode", Variant::Enum(Enum::from_u32(1)))
+            .with_property("PixelsPerStud", 50.0f32));
+        // A Frame, not text: text would make this test's egui context the
+        // process-wide one text is measured with (gui.rs TEXT_CTX), and the
+        // other Play tests' fonts are not bound in it.
+        let half = UDim2::new(UDim::new(0.5, 0), UDim::new(0.3, 0));
+        game.doc.insert(sg, InstanceBuilder::new("Frame").with_property("Size", half));
+        // In front of the board's Front face (−Z), looking at it.
+        game.cam.pos = Vec3::new(0.0, 0.0, -20.0);
+        game.cam.yaw = std::f32::consts::PI;
+        game.cam.pitch = 0.0;
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let frame = |game: &mut Game, show_gui: bool| {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::hover());
+                game.draw_view_gui(ui.ctx(), &ui.painter_at(rect), rect, &resp, show_gui);
+            });
+            game.gui.world_batches().iter().map(|b| b.indices.len()).sum::<usize>()
+        };
+        assert!(frame(&mut game, true) > 0, "the shown SurfaceGui makes world GUI triangles");
+        assert_eq!(frame(&mut game, false), 0, "Show UI off draws none");
+        assert!(frame(&mut game, true) > 0, "and they come back when it is on again");
     }
 }
