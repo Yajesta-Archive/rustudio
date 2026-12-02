@@ -239,10 +239,21 @@ pub(crate) enum Op {
     /// Luau running; `side` None = the edit DataModel.
     /// `done`: the outcome and frames since (prints arrive a frame or two later).
     Eval { side: Option<rustudio_engine::runtime::Side>, id: u64, out_from: u64, done: Option<(J, u32)> },
+    /// `gui` (the default): the window's pixels over the 3D view, so ScreenGuis,
+    /// BillboardGuis, the CoreGui HUD and in Edit the selection outline and
+    /// view cube are in it. On by default because agents need to see the UI
+    /// they build; it is not Studio's behaviour (ScreenshotHud's
+    /// HidePlayerGuiForCaptures and HideCoreGuiForCaptures default to true).
+    /// `gui: false` is the renderer's 3D frame alone, or an error before
+    /// there is one. `crop`: where the view was when the window screenshot
+    /// was asked for.
     Shot {
+        #[cfg(not(target_arch = "wasm32"))]
         save: Option<PathBuf>,
+        gui: bool,
         requested: bool,
         settled: bool,
+        crop: Option<crate::app::ViewCrop>,
         asked: Instant,
         #[cfg(target_arch = "wasm32")]
         readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,

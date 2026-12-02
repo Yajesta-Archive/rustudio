@@ -63,6 +63,8 @@ struct Shot {
     asked: Instant,
     requested: bool,
     settled: bool,
+    /// Where the view was when the window screenshot was asked for.
+    crop: Option<crate::app::ViewCrop>,
 }
 
 impl Control {
@@ -150,7 +152,7 @@ impl crate::app::Editor {
                     if let Some(old) = c.shot.take() {
                         let _ = old.reply.send("error superseded by another shot".into());
                     }
-                    c.shot = Some(Shot { path: PathBuf::from(arg), reply, asked: Instant::now(), requested: false, settled: false });
+                    c.shot = Some(Shot { path: PathBuf::from(arg), reply, asked: Instant::now(), requested: false, settled: false, crop: None });
                 }
                 "viewport" => {
                     let v: Vec<i64> = arg.split(',').filter_map(|s| s.trim().parse().ok()).collect();
@@ -267,21 +269,14 @@ impl crate::app::Editor {
                         }
                         let _ = s.reply.send(reply);
                     } else {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                        s.crop = Some(crate::app::ViewCrop::now(ctx, self.game.viewport_rect));
+                        crate::app::request_screenshot(ctx, crate::app::ShotTag::Control);
                     }
                 }
-            } else if let Some(image) = ctx.input(|i| i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })) {
+            } else if let Some(image) = crate::app::tagged_screenshot(ctx, crate::app::ShotTag::Control) {
                 let s = c.shot.take().expect("pending shot");
-                let ppp = ctx.pixels_per_point();
-                let (x0, y0, w, h) = crate::app::view_pixels(self.game.viewport_rect, ppp, image.size);
-                let pixels = (0..h)
-                    .flat_map(|y| (0..w).map(move |x| (x, y)))
-                    .map(|(x, y)| image.pixels[(y0 + y) * image.size[0] + x0 + x])
-                    .collect();
-                let view = egui::ColorImage::new([w, h], pixels);
+                let view = s.crop.expect("crop kept with the request").cut(&image);
+                let [w, h] = view.size;
                 let saved = if s.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ppm")) {
                     save_ppm(&view, &s.path)
                 } else {

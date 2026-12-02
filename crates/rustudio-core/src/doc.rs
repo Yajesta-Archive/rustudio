@@ -413,6 +413,14 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("Script" | "LocalScript" | "BaseScript", "Enabled") => Some(Variant::Bool(true)),
         ("Player", "CanLoadCharacterAppearance") => Some(Variant::Bool(true)),
         ("BubbleChatMessageProperties", "TailVisible") => Some(Variant::Bool(true)),
+        // create.roblox.com/docs/reference/engine/classes/ScreenshotHud:
+        // "Defaults to `true`, so any enabled `Enum.CoreGuiType` elements are
+        // hidden for the duration of the capture and restored afterward."
+        ("ScreenshotHud", "HideCoreGuiForCaptures") => Some(Variant::Bool(true)),
+        // Same page: "Defaults to `true`, so any enabled `ScreenGui` instances
+        // under the `Players.LocalPlayer`'s `PlayerGui` are hidden for the
+        // duration of the capture and restored afterward."
+        ("ScreenshotHud", "HidePlayerGuiForCaptures") => Some(Variant::Bool(true)),
         _ => None,
     }
 }
@@ -2951,6 +2959,20 @@ mod tests {
         let xml = d.encode_all(true).unwrap();
         let back = Document::from_place_bytes(&xml, "t".into()).unwrap();
         assert_eq!(back.count_class("BasePart"), d.count_class("BasePart"));
+    }
+
+    /// Roblox documents both capture flags as true (create.roblox.com,
+    /// ScreenshotHud); the reflection database has no default, so without
+    /// constructor_default a fresh one read false.
+    #[test]
+    fn screenshot_hud_hides_guis_for_captures_by_default() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let hud = d.insert(root, InstanceBuilder::new("ScreenshotHud").with_name("ScreenshotHud"));
+        for m in ["HideCoreGuiForCaptures", "HidePlayerGuiForCaptures"] {
+            assert_eq!(class_default("ScreenshotHud", m), Some(Variant::Bool(true)), "{m}");
+            assert_eq!(d.prop(hud, m), Some(Variant::Bool(true)), "{m}");
+        }
     }
 }
 

@@ -70,11 +70,18 @@ impl Editor {
             "get_source" => self.mcp_get_source(a).map(Into::into),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
+            #[cfg(target_arch = "wasm32")]
+            "screenshot" if s(a, "path").is_some() => {
+                Err("\"path\" isn't available in the browser build: it has no file system, so the PNG only comes back in the reply".into())
+            }
             "screenshot" => Ok(Step::Wait(
                 Op::Shot {
+                    #[cfg(not(target_arch = "wasm32"))]
                     save: s(a, "path").map(PathBuf::from),
+                    gui: flag(a, "gui", true),
                     requested: false,
                     settled: false,
+                    crop: None,
                     asked: Instant::now(),
                     #[cfg(target_arch = "wasm32")]
                     readback: None,
@@ -1299,10 +1306,10 @@ impl Editor {
                 Some(r)
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Op::Shot { save, requested, settled, asked } => self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked),
+            Op::Shot { save, gui, requested, settled, crop, asked } => self.mcp_poll_shot(ctx, save.clone(), *gui, requested, settled, crop, *asked),
             #[cfg(target_arch = "wasm32")]
-            Op::Shot { save, requested, settled, asked, readback } => {
-                self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, readback)
+            Op::Shot { gui, requested, settled, crop, asked, readback } => {
+                self.mcp_poll_shot_web(ctx, *gui, requested, settled, crop, *asked, readback)
             }
             Op::Play { want } => {
                 let playing = self.game.play.is_some();
@@ -1565,7 +1572,16 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant) -> Option<ToolResult> {
+    fn mcp_poll_shot(
+        &mut self,
+        ctx: &egui::Context,
+        save: Option<PathBuf>,
+        gui: bool,
+        requested: &mut bool,
+        settled: &mut bool,
+        crop: &mut Option<crate::app::ViewCrop>,
+        asked: Instant,
+    ) -> Option<ToolResult> {
         if !*requested {
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
@@ -1579,39 +1595,29 @@ impl Editor {
             }
             *requested = true;
             *settled = ready;
-            let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
-            if let Some((w, h, rgba)) = direct {
-                return Some(shot_result(w, h, rgba, save.as_deref(), *settled));
+            if !gui {
+                let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
+                return Some(match direct {
+                    Some((w, h, rgba)) => shot_result(w, h, rgba, save.as_deref(), *settled),
+                    None => ToolResult::error(NO_3D_FRAME),
+                });
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            *crop = Some(crate::app::ViewCrop::now(ctx, self.game.viewport_rect));
+            crate::app::request_screenshot(ctx, crate::app::ShotTag::Mcp);
             return None;
         }
-        let image = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
-        let image = image?;
-        let ppp = ctx.pixels_per_point();
-        let (x0, y0, w, h) = crate::app::view_pixels(self.game.viewport_rect, ppp, image.size);
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            for x in 0..w {
-                let p = image.pixels[(y0 + y) * image.size[0] + x0 + x];
-                rgba.extend_from_slice(&[p.r(), p.g(), p.b(), 255]);
-            }
-        }
-        Some(shot_result(w as u32, h as u32, rgba, save.as_deref(), *settled))
+        window_shot(ctx, *crop, save.as_deref(), *settled)
     }
 
     #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
     fn mcp_poll_shot_web(
         &mut self,
         ctx: &egui::Context,
-        _save: Option<PathBuf>,
+        gui: bool,
         requested: &mut bool,
         settled: &mut bool,
+        crop: &mut Option<crate::app::ViewCrop>,
         asked: Instant,
         readback: &mut Option<std::sync::mpsc::Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     ) -> Option<ToolResult> {
@@ -1628,6 +1634,12 @@ impl Editor {
             }
             *requested = true;
             *settled = ready;
+            if gui {
+                *crop = Some(crate::app::ViewCrop::now(ctx, self.game.viewport_rect));
+                crate::app::request_screenshot(ctx, crate::app::ShotTag::Mcp);
+                ctx.request_repaint();
+                return None;
+            }
             let rx = self
                 .game
                 .renderer
@@ -1640,12 +1652,15 @@ impl Editor {
                     ctx.request_repaint();
                     return None;
                 }
-                None => {
-                    return Some(ToolResult::error(
-                        "No rendered 3D viewport frame yet (open a place so the 3D view is visible).",
-                    ));
-                }
+                None => return Some(ToolResult::error(NO_3D_FRAME)),
             }
+        }
+        if gui {
+            let r = window_shot(ctx, *crop, None, *settled);
+            if r.is_none() {
+                ctx.request_repaint();
+            }
+            return r;
         }
         if let Some(rs) = self.game.render_state.as_ref() {
             let _ = rs.device.poll(egui_wgpu::wgpu::PollType::Poll);
@@ -1705,6 +1720,18 @@ fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: 
         content: vec![json!({ "type": "image", "data": base64(png.get_ref()), "mimeType": "image/png" }), json!({ "type": "text", "text": note })],
         is_error: false,
     }
+}
+
+const NO_3D_FRAME: &str = "No rendered 3D viewport frame yet (open a place so the 3D view is visible).";
+
+/// The window screenshot this tool asked for, cut to where the 3D view was
+/// when it asked: what a person sees there, GUIs included. None until it
+/// arrives.
+fn window_shot(ctx: &egui::Context, crop: Option<crate::app::ViewCrop>, save: Option<&Path>, settled: bool) -> Option<ToolResult> {
+    let image = crate::app::tagged_screenshot(ctx, crate::app::ShotTag::Mcp)?;
+    let view = crop?.cut(&image);
+    let rgba = view.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b(), 255]).collect();
+    Some(shot_result(view.size[0] as u32, view.size[1] as u32, rgba, save, settled))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -3673,6 +3673,119 @@ pub fn view_pixels(r: egui::Rect, ppp: f32, size: [usize; 2]) -> (usize, usize, 
     (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
 }
 
+/// Who asked for a window screenshot, carried in the request's `UserData`.
+/// egui answers every request made in a frame with one event each, all with
+/// the same image, so an asker that takes only its own tag never takes a
+/// picture someone else asked for at another moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShotTag {
+    /// The MCP `screenshot` tool.
+    Mcp,
+    /// The control socket's `shot`.
+    Control,
+    /// View > Screenshot.
+    User,
+}
+
+/// Asks for a screenshot of this viewport; it arrives a frame or two later,
+/// for `tagged_screenshot` with the same tag.
+pub fn request_screenshot(ctx: &egui::Context, tag: ShotTag) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(tag)));
+}
+
+/// The screenshot of this viewport that `tag` asked for, if it arrived this
+/// frame.
+pub fn tagged_screenshot(ctx: &egui::Context, tag: ShotTag) -> Option<std::sync::Arc<egui::ColorImage>> {
+    ctx.input(|i| find_screenshot(&i.raw.events, i.raw.viewport_id, tag))
+}
+
+fn find_screenshot(events: &[egui::Event], viewport: egui::ViewportId, tag: ShotTag) -> Option<std::sync::Arc<egui::ColorImage>> {
+    events.iter().find_map(|e| match e {
+        egui::Event::Screenshot { viewport_id, user_data, image }
+            if *viewport_id == viewport && user_data.data.as_ref().and_then(|d| d.downcast_ref::<ShotTag>()) == Some(&tag) =>
+        {
+            Some(image.clone())
+        }
+        _ => None,
+    })
+}
+
+/// Where the 3D view sat in the window when a screenshot was asked for: its
+/// rectangle in points and the pixels per point at that moment. Kept with
+/// the request, so a resize or a zoom before the image arrives cannot move
+/// the crop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewCrop {
+    pub rect: egui::Rect,
+    pub ppp: f32,
+}
+
+impl ViewCrop {
+    pub fn now(ctx: &egui::Context, rect: egui::Rect) -> Self {
+        ViewCrop { rect, ppp: ctx.pixels_per_point() }
+    }
+
+    /// The view's whole pixels (`view_pixels`) cut from a window screenshot.
+    pub fn cut(&self, image: &egui::ColorImage) -> egui::ColorImage {
+        let (x0, y0, w, h) = view_pixels(self.rect, self.ppp, image.size);
+        let pixels = (y0..y0 + h)
+            .flat_map(|y| image.pixels[y * image.size[0] + x0..][..w].iter().copied())
+            .collect();
+        egui::ColorImage::new([w, h], pixels)
+    }
+}
+
+#[cfg(test)]
+mod window_shot_tests {
+    use super::{find_screenshot, ShotTag, ViewCrop};
+    use std::sync::Arc;
+
+    fn shot(viewport: egui::ViewportId, tag: Option<ShotTag>, grey: u8) -> egui::Event {
+        egui::Event::Screenshot {
+            viewport_id: viewport,
+            user_data: tag.map(egui::UserData::new).unwrap_or_default(),
+            image: Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::from_gray(grey)])),
+        }
+    }
+
+    fn grey(image: Option<Arc<egui::ColorImage>>) -> Option<u8> {
+        image.map(|i| i.pixels[0].r())
+    }
+
+    #[test]
+    fn each_asker_takes_only_its_own_screenshot() {
+        let root = egui::ViewportId::ROOT;
+        let other = egui::ViewportId::from_hash_of("other");
+        let events = vec![
+            shot(root, None, 1),
+            shot(other, Some(ShotTag::Mcp), 2),
+            shot(root, Some(ShotTag::Control), 3),
+            shot(root, Some(ShotTag::Mcp), 4),
+        ];
+        assert_eq!(grey(find_screenshot(&events, root, ShotTag::Mcp)), Some(4));
+        assert_eq!(grey(find_screenshot(&events, root, ShotTag::Control)), Some(3));
+        assert_eq!(grey(find_screenshot(&events, root, ShotTag::User)), None);
+        assert_eq!(grey(find_screenshot(&events, other, ShotTag::Mcp)), Some(2));
+        assert_eq!(grey(find_screenshot(&events[..3], root, ShotTag::Mcp)), None);
+    }
+
+    #[test]
+    fn view_crop_cuts_the_view_in_pixels() {
+        // A 6x4 window whose pixel (x, y) has red x and green y.
+        let pixels = (0..4).flat_map(|y| (0..6).map(move |x| egui::Color32::from_rgb(x, y, 0))).collect();
+        let window = egui::ColorImage::new([6, 4], pixels);
+        // A view from (1, 0.5) to (2.5, 1.5) points at 2 pixels per point.
+        let crop = ViewCrop { rect: egui::Rect::from_min_max(egui::pos2(1.0, 0.5), egui::pos2(2.5, 1.5)), ppp: 2.0 };
+        let view = crop.cut(&window);
+        assert_eq!(view.size, [3, 2]);
+        let at: Vec<(u8, u8)> = view.pixels.iter().map(|p| (p.r(), p.g())).collect();
+        assert_eq!(at, vec![(2, 1), (3, 1), (4, 1), (2, 2), (3, 2), (4, 2)]);
+        // Clipped to the image when the window shrank below the view.
+        let crop = ViewCrop { rect: egui::Rect::from_min_max(egui::pos2(2.0, 1.0), egui::pos2(10.0, 10.0)), ppp: 1.0 };
+        assert_eq!(crop.cut(&window).size, [4, 3]);
+    }
+}
+
 /// The selected parts for one (document, journal end, scene) state and
 /// selection, and the ribbon's questions about them, answered once.
 #[derive(Default)]

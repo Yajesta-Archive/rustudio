@@ -54,9 +54,15 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("read_output", Read, false, false,
         "The Output panel's lines since a cursor (each line has a `seq`; pass the returned `next` back as `since` to tail). Filter by level and text. The first call without `since` returns the last `limit` lines.",
         r#"{"since": {"type": "integer", "minimum": 0}, "levels": {"type": "array", "items": {"enum": ["print", "info", "warn", "error"]}}, "contains": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "Default 200"}}"#, []),
+    #[cfg(not(target_arch = "wasm32"))]
     tool!("screenshot", Read, false, false,
-        "A PNG of the 3D view once everything in sight has loaded (or after 20 s). Returned as an image; with `path` it is also saved there.",
-        r#"{"path": {"type": "string", "description": "Also save the PNG here (absolute path)"}}"#, []),
+        "A PNG of the 3D view as it shows in the window: ScreenGuis, BillboardGuis and the HUD, and in edit mode the selection outline and view cube, are in it (`gui: false` for the rendered 3D scene alone). Taken once everything in sight has loaded (or after 20 s). Returned as an image; with `path` it is also saved there.",
+        r#"{"path": {"type": "string", "description": "Also save the PNG here (absolute path)"},
+            "gui": {"type": "boolean", "description": "Default true: the view as it shows, GUIs drawn over it included. false: the rendered 3D scene alone (an error until the view has drawn a frame)"}}"#, []),
+    #[cfg(target_arch = "wasm32")]
+    tool!("screenshot", Read, false, false,
+        "A PNG of the 3D view as it shows in the window: ScreenGuis, BillboardGuis and the HUD, and in edit mode the selection outline and view cube, are in it (`gui: false` for the rendered 3D scene alone). Taken once everything in sight has loaded (or after 12 s). Returned as an image only: the browser build has no file system to save it to.",
+        r#"{"gui": {"type": "boolean", "description": "Default true: the view as it shows, GUIs drawn over it included. false: the rendered 3D scene alone (an error until the view has drawn a frame)"}}"#, []),
     tool!("list_plugins", Read, false, false,
         "The Studio plugins loaded in this window: id, name, file, whether running, errors.",
         "{}", []),
@@ -274,5 +280,18 @@ mod tests {
         // Read tools never write; live tools are the live group's.
         assert!(TOOLS.iter().filter(|t| t.group == Group::Read).all(|t| !t.write && !t.doc_write));
         assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));
+    }
+
+    /// `gui` everywhere; `path` only where there is a file system to save to.
+    #[test]
+    fn screenshot_schema_offers_gui_and_path_only_where_it_saves() {
+        let list = list();
+        let shot = list.iter().find(|t| t["name"] == "screenshot").expect("screenshot tool");
+        let props = &shot["inputSchema"]["properties"];
+        assert_eq!(props["gui"]["type"], "boolean");
+        assert!(props["gui"]["description"].as_str().unwrap().starts_with("Default true"));
+        let native = cfg!(not(target_arch = "wasm32"));
+        assert_eq!(props.get("path").is_some(), native);
+        assert_eq!(shot["description"].as_str().unwrap().contains("`path`"), native);
     }
 }
