@@ -398,6 +398,8 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("ScrollingFrame", "MidImage") => id("rbxasset://textures/ui/Scroll/scroll-middle.png"),
         ("ScrollingFrame", "BottomImage") => id("rbxasset://textures/ui/Scroll/scroll-bottom.png"),
         ("SurfaceAppearance", "SurfaceSlot") => Some(Variant::Int32(-1)),
+        // Roblox docs (Humanoid.RequiresNeck): "This property defaults to true".
+        ("Humanoid", "RequiresNeck") => Some(Variant::Bool(true)),
         // AnimationConstraint defaults verified in Studio 0.744: non-kinematic soft spring.
         ("AnimationConstraint", "IsKinematic") => Some(Variant::Bool(false)),
         ("AnimationConstraint", "LinearStrength" | "LinearDamping" | "AngularStrength" | "AngularDamping") => {
