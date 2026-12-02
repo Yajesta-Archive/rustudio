@@ -181,19 +181,7 @@ pub mod run_harness {
         Err("save_png is not supported on wasm32".into())
     }
 
-    #[derive(Debug, Clone)]
-    pub enum HarnessAction {
-        UiAction(String),
-        PointerAt(f32, f32),
-        Shift(bool),
-    }
-
-    #[derive(Default)]
-    pub struct HarnessInput {
-        pub actions: Vec<(f32, HarnessAction)>,
-        pub pointer: Option<(f32, f32)>,
-        pub shift: bool,
-    }
+    pub use crate::harness_input::{parse_harness_key, HarnessAction, HarnessInput};
 
     pub struct BenchCfg {
         pub play: bool,
@@ -234,6 +222,11 @@ pub mod run_harness {
     }
 
     impl RunHarness {
+        /// Seconds on the input clock (the web has no --from-play).
+        pub fn now(&self) -> Option<f32> {
+            Some(rustudio_core::sim_clock::since(self.started).as_secs_f32() - self.held)
+        }
+
         pub fn bench_frame(&mut self, _game: &mut crate::game::Game, _ctx: &egui::Context, _work_ms: f32, _dt: f32) -> bool {
             false
         }

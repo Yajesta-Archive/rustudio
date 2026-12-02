@@ -3627,8 +3627,16 @@ impl Editor {
 }
 
 impl Editor {
+    /// The web has no plugins or pointer scripts: its named actions (none
+    /// come from send_input) are menu actions.
     #[cfg(target_arch = "wasm32")]
-    pub fn harness_inject(&mut self, _raw: &mut egui::RawInput) {}
+    pub fn harness_inject(&mut self, raw: &mut egui::RawInput) {
+        let mut input = std::mem::take(&mut self.harness.run.input);
+        input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), self.harness.run.now(), raw, |name, _| {
+            self.harness.ui_due.push(name);
+        });
+        self.harness.run.input = input;
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn harness_inject(&mut self, raw: &mut egui::RawInput) {

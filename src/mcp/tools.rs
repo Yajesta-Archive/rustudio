@@ -216,7 +216,6 @@ pub fn available_on_target(name: &str) -> bool {
                 | "unload_plugin"
                 | "list_plugins"
                 | "profile_diff"
-                | "send_input"
                 | "open_place"
                 | "save_place"
                 | "upload_asset"

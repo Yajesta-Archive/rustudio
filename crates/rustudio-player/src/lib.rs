@@ -9,6 +9,7 @@ pub mod edit_audio;
 pub mod emote_wheel;
 pub mod game;
 pub mod game_view;
+pub mod harness_input;
 pub mod keys;
 pub mod luau_eval;
 #[cfg(not(target_arch = "wasm32"))]

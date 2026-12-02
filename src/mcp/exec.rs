@@ -111,7 +111,6 @@ impl Editor {
             "ui_action" => self.mcp_ui_action(a).map(Into::into),
             "play" => self.mcp_play(a),
             "stop" => self.mcp_stop(),
-            #[cfg(not(target_arch = "wasm32"))]
             "send_input" => self.mcp_send_input(a),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
@@ -770,7 +769,6 @@ impl Editor {
         })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_send_input(&mut self, a: &J) -> R<Step> {
         use crate::app::HarnessAction as H;
         let steps = a.get("steps").and_then(|s| s.as_array()).ok_or("steps: a list")?;
@@ -1320,10 +1318,7 @@ impl Editor {
                 }
                 None
             }
-            #[cfg(not(target_arch = "wasm32"))]
             Op::Input { until } => (self.harness.run.now().unwrap_or(f32::MAX) >= *until).then(|| ToolResult::text("Input sent")),
-            #[cfg(target_arch = "wasm32")]
-            Op::Input { .. } => Some(ToolResult::error("send_input is unavailable on web")),
             Op::Load { live, frames } => {
                 if let Some(e) = self.cloud.open_error.clone() {
                     return Some(ToolResult::error(format!("The place didn't open: {e}")));
