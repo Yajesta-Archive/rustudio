@@ -126,6 +126,19 @@ struct Root {
 }
 
 impl Gui {
+    /// This frame's SurfaceGui / BillboardGui triangles for the renderer's
+    /// depth-tested pass, as the last `draw` left them.
+    pub fn world_batches(&self) -> &[rustudio_render::world_gui::GuiBatch] {
+        &self.world_batches
+    }
+
+    /// Drops the world GUI triangles for a frame that skips `draw` (Show UI
+    /// off), and the key that would let the next `draw` keep them.
+    pub fn clear_world_batches(&mut self) {
+        self.world_batches.clear();
+        self.world_batches_key = None;
+    }
+
     /// Drops TextBox keyboard focus without firing FocusLost (the session
     /// it belonged to has ended: Play stopping with the chat bar focused
     /// would otherwise leave the editor's keys going to a box that's gone).
@@ -1816,7 +1829,10 @@ impl Gui {
         }
         // The world SurfaceGuis' triangles, then every world root's in order.
         // Reuse the previous frame's projected `world_batches` when the camera,
-        // atlas, and every SurfaceGui job are identical (common on still frames).
+        // atlas, and every SurfaceGui job are identical (common on still frames):
+        // its corners and light, and each mesh's bounds, texture, indices and
+        // vertices, since a mesh can change in place (`rescale_font_uvs`) or a
+        // new one can land at a freed one's address with the same counts.
         {
             let only_surface_jobs = !world_parts.is_empty()
                 && world_parts.iter().all(|p| matches!(p, WorldPart::Job(_)));
@@ -1837,8 +1853,13 @@ impl Gui {
                     for (b, m) in &j.items {
                         for f in [b.min.x, b.min.y, b.max.x, b.max.y] { f.to_bits().hash(&mut h); }
                         (Arc::as_ptr(m) as usize).hash(&mut h);
+                        m.texture_id.hash(&mut h);
+                        m.indices.hash(&mut h);
                         m.vertices.len().hash(&mut h);
-                        m.indices.len().hash(&mut h);
+                        for v in &m.vertices {
+                            for f in [v.pos.x, v.pos.y, v.uv.x, v.uv.y] { f.to_bits().hash(&mut h); }
+                            u32::from_le_bytes(v.color.to_array()).hash(&mut h);
+                        }
                     }
                 }
                 Some(h.finish())
@@ -4248,6 +4269,119 @@ mod surface_spec_tests {
 #[cfg(test)]
 mod surface_job_tests {
     use super::*;
+    use rbx_dom_weak::types::{CFrame, Enum, Matrix3, UDim, UDim2, Vector3};
+    use rbx_dom_weak::InstanceBuilder;
+
+    /// A 12 x 8 stud board with a PixelsPerStud SurfaceGui on its Front face
+    /// holding a "Buy" TextButton, and a camera in front of it looking at it.
+    fn board_scene() -> (Document, Camera, Ref) {
+        let mut d = Document::new_place();
+        let ws = d.workspace().expect("workspace");
+        let board = d.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(12.0, 8.0, 1.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())));
+        let sg = d.insert(board, InstanceBuilder::new("SurfaceGui")
+            .with_property("SizingMode", Variant::Enum(Enum::from_u32(1)))
+            .with_property("PixelsPerStud", 50.0f32));
+        let full = UDim2::new(UDim::new(0.5, 0), UDim::new(0.3, 0));
+        d.insert(sg, InstanceBuilder::new("TextButton").with_property("Size", full).with_property("Text", "Buy"));
+        // In front of the board's Front face (−Z), looking at it.
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 0.0, -20.0);
+        cam.yaw = std::f32::consts::PI;
+        cam.pitch = 0.0;
+        (d, cam, sg)
+    }
+
+    /// One frame of `draw` over an 800 x 600 view.
+    fn draw_frame(gui: &mut Gui, d: &mut Document, cam: &Camera, ctx: &egui::Context, store: &mut AssetStore) {
+        gui.sync_roots(d);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            gui.draw(
+                ui.ctx(),
+                &ui.painter().clone(),
+                DrawIn {
+                    render_state: None,
+                    doc: d,
+                    cam,
+                    rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)),
+                    store,
+                    doc_dir: None,
+                    playing: true,
+                    fixed_step: true,
+                    roots: Roots::View,
+                },
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    fn triangles(gui: &Gui) -> usize {
+        gui.world_batches().iter().map(|b| b.indices.len()).sum()
+    }
+
+    /// A SurfaceGui seen on a still frame keeps its triangles: `draw` reuses
+    /// the last frame's projected batches, so nothing may empty them between
+    /// frames except `clear_world_batches`, which also forgets the key.
+    #[test]
+    fn still_frame_keeps_surface_gui_triangles() {
+        let (mut d, cam, _) = board_scene();
+        let ctx = egui::Context::default();
+        let mut store = AssetStore::default();
+        let mut gui = Gui::default();
+        draw_frame(&mut gui, &mut d, &cam, &ctx, &mut store);
+        let first = triangles(&gui);
+        assert!(first > 0, "the SurfaceGui's button must make world GUI triangles");
+        draw_frame(&mut gui, &mut d, &cam, &ctx, &mut store);
+        assert_eq!(triangles(&gui), first, "a still frame must keep them");
+        gui.clear_world_batches();
+        assert_eq!(gui.world_batches().len(), 0);
+        draw_frame(&mut gui, &mut d, &cam, &ctx, &mut store);
+        assert_eq!(triangles(&gui), first, "a frame after a skipped one must make them again");
+    }
+
+    /// The reuse key covers what a SurfaceGui mesh draws, not only its
+    /// layout: a kept mesh changed in place (same allocation, bounds and
+    /// counts, as `rescale_font_uvs` does) must be projected again on a
+    /// still frame, for a new vertex colour and for a new texture.
+    #[test]
+    fn still_frame_reprojects_a_surface_mesh_changed_in_place() {
+        let (mut d, cam, sg) = board_scene();
+        let ctx = egui::Context::default();
+        let mut store = AssetStore::default();
+        let mut gui = Gui::default();
+        // (the first frames lay out before the font is ready, uncached)
+        for _ in 0..5 {
+            if gui.cache.contains_key(&sg) {
+                break;
+            }
+            draw_frame(&mut gui, &mut d, &cam, &ctx, &mut store);
+        }
+        let triangles_before = triangles(&gui);
+        let colours = |gui: &Gui| -> Vec<[u8; 4]> { gui.world_batches().iter().flat_map(|b| b.vertices.iter().map(|v| v.color)).collect() };
+        let before = colours(&gui);
+        let mut change = |gui: &mut Gui, edit: &dyn Fn(&mut Mesh)| {
+            gui.memo.clear();
+            let kept = gui.cache.get_mut(&sg).expect("the SurfaceGui's root is cached");
+            for (_, m) in &mut kept.citems {
+                edit(Arc::get_mut(m).expect("only the root cache holds the mesh"));
+            }
+        };
+        change(&mut gui, &|m: &mut Mesh| {
+            for v in &mut m.vertices {
+                v.color = Color32::from_rgb(1, 2, 3);
+            }
+        });
+        draw_frame(&mut gui, &mut d, &cam, &ctx, &mut store);
+        assert_eq!(triangles(&gui), triangles_before, "same layout");
+        let after = colours(&gui);
+        assert_ne!(after, before, "a new vertex colour must reach the batches");
+        assert!(after.iter().all(|c| c[..3] == [1, 2, 3]), "every triangle has the new colour");
+        let marked = egui::TextureId::User(4242);
+        change(&mut gui, &|m: &mut Mesh| m.texture_id = marked);
+        draw_frame(&mut gui, &mut d, &cam, &ctx, &mut store);
+        assert!(gui.world_batches().iter().all(|b| b.texture == Some(marked)), "a new texture must reach the batches");
+    }
 
     /// Splitting the frame's SurfaceGui jobs over threads returns, job for
     /// job and bit for bit, what projecting them in order on one thread does.

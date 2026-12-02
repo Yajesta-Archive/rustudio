@@ -489,8 +489,9 @@ pub struct Gui {
     /// while keeping game UI (`PlayerGui` and world GUIs) visible.
     pub hide_core_gui: bool,
     /// SurfaceGui / BillboardGui triangles (AlwaysOnTop false) for the
-    /// renderer's depth-tested pass, by egui texture (round 23).
-    pub world_batches: Vec<rustudio_render::world_gui::GuiBatch>,
+    /// renderer's depth-tested pass, by egui texture (round 23). Kept from
+    /// frame to frame: a still frame reuses them (`world_batches_key`).
+    pub(crate) world_batches: Vec<rustudio_render::world_gui::GuiBatch>,
     /// Cache key `(hash, n_in, n_out)` for reusing `world_batches` when the
     /// camera and all SurfaceGui jobs are unchanged since the previous frame.
     pub(crate) world_batches_key: Option<(u64, u64, u64)>,
