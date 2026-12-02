@@ -1319,6 +1319,16 @@ impl Document {
         doc
     }
 
+    /// A place or model file's bytes, its kind from `name`'s extension as
+    /// `open` takes it from a path: an unsaved document titled `name`.
+    pub fn from_file_bytes(bytes: &[u8], name: &str) -> Result<Self, String> {
+        let (kind, _) = Self::kind_for(Path::new(name))
+            .ok_or("unsupported file type (use .rbxl, .rbxlx, .rbxm or .rbxmx)")?;
+        let mut doc = Self::from_dom(Self::decode(bytes)?, kind, None, name.to_string());
+        doc.ensure_services();
+        Ok(doc)
+    }
+
     pub fn from_place_bytes(bytes: &[u8], title: String) -> Result<Self, String> {
         let mut doc = Self::from_dom(Self::decode(bytes)?, DocKind::Place, None, title);
         doc.ensure_services();

@@ -149,8 +149,8 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"position": {"type": "array", "items": {"type": "number"}}, "yaw": {"type": "number"}, "pitch": {"type": "number"}, "fov": {"type": "number"}}"#, ["position"]),
     // ---- places
     tool!("open_place", Places, true, false,
-        "Opens a place or model file (.rbxl / .rbxlx / .rbxm / .rbxmx) or a project folder / *.project.json, replacing the open place. Refuses when the open place has unsaved changes unless discard_changes is true.",
-        r#"{"file": {"type": "string"}, "discard_changes": {"type": "boolean"}}"#, ["file"]),
+        "Opens a place or model file (.rbxl / .rbxlx / .rbxm / .rbxmx) or a project folder / *.project.json, replacing the open place. Give file (a path rustudio can read), or the file's bytes as data with its name (Rustudio Web, which has no files, takes only these; up to about 24 MB through the web relay). Refuses when the open place has unsaved changes unless discard_changes is true.",
+        r#"{"file": {"type": "string", "description": "Absolute path"}, "data": {"type": "string", "description": "The file's bytes, base64"}, "name": {"type": "string", "description": "File name for data (place.rbxl): its extension says what it is"}, "discard_changes": {"type": "boolean"}}"#, []),
     tool!("open_roblox_place", Places, true, false,
         "Opens a place from Roblox (as File > Open from Roblox), optionally a version or as a local copy, and waits until it has loaded.",
         r#"{"place_id": {"type": "integer"}, "version": {"type": "integer"}, "local_copy": {"type": "boolean"}, "discard_changes": {"type": "boolean"}}"#, ["place_id"]),
@@ -158,8 +158,8 @@ pub static TOOLS: &[ToolDef] = &[
         "Joins a Team Create session (universe and place ids) and waits until its DataModel is in (up to 3 minutes).",
         r#"{"universe_id": {"type": "integer"}, "place_id": {"type": "integer"}, "discard_changes": {"type": "boolean"}}"#, ["universe_id", "place_id"]),
     tool!("save_place", Places, true, false,
-        "Writes the open place to a file (.rbxl binary or .rbxlx XML by extension). By default a copy: the window keeps its place (a live Team Create session stays live). copy=false makes the file the place's own (as File > Save As), not allowed for live places.",
-        r#"{"file": {"type": "string", "description": "Absolute path"}, "copy": {"type": "boolean", "description": "Default true"}}"#, ["file"]),
+        "Writes the open place to a file (.rbxl binary or .rbxlx XML by extension). By default a copy: the window keeps its place (a live Team Create session stays live). copy=false makes the file the place's own (as File > Save As), not allowed for live places. Without file the reply carries the bytes instead, base64 in an embedded resource, in the format name's extension gives (default the place's title, else place.rbxl); Rustudio Web, which has no files, saves only this way.",
+        r#"{"file": {"type": "string", "description": "Absolute path"}, "name": {"type": "string", "description": "Without file: the file name the bytes are for (place.rbxlx for XML)"}, "copy": {"type": "boolean", "description": "Default true"}}"#, []),
     tool!("upload_asset", Places, true, false,
         "Uploads a local asset file to Roblox using the signed-in account (or a group) and returns its asset_id, content_id (rbxassetid://<id>), optional revision_id, and for Decal/Image uploads the resolved image_asset_id / image_content_id usable directly in ImageLabel.Image / Decal.Texture / SurfaceAppearance. Pass `asset_id` to push a new version of an existing asset (PATCH). Uses chunked multipart upload automatically above 7 MiB and retries HTTP 429/5xx automatically. Supported formats: images (.png, .jpg, .jpeg, .bmp, .tga -> Decal), audio (.mp3, .ogg, .wav, .flac -> Audio), models/animations/meshes (.rbxm, .rbxmx, .fbx, .obj, .gltf, .glb -> Model or Animation).",
         r#"{"file": {"type": "string", "description": "Absolute path to the local asset file"},
@@ -211,8 +211,6 @@ pub fn available_on_target(name: &str) -> bool {
                 | "list_plugins"
                 | "profile_diff"
                 | "send_input"
-                | "open_place"
-                | "save_place"
                 | "upload_asset"
                 | "upload_assets"
         )
