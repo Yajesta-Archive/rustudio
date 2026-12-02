@@ -27,6 +27,11 @@ pub(crate) struct Npc {
     humanoid: Ref,
     root: Ref,
     rig: rig::Rig,
+    /// `rig::joints_key` when `rig` was read (a joint turned on or off,
+    /// added or taken away reads it again).
+    rig_key: u64,
+    /// Parts its joints no longer hold to the root (`update_loose`).
+    loose: Loose,
     r6: bool,
     shape: rustudio_physics::physics::HumShape,
     hum: Humanoid,
@@ -249,12 +254,15 @@ impl Game {
                 continue;
             }
             let rig = rig::Rig::read(&self.doc, model);
+            let rig_key = rig::joints_key(&self.doc, model);
             let r6 = self.doc.find_named(model, "UpperTorso").is_none();
             let shape = hum_shape(&self.doc, model, 0.0);
             let npc = Npc {
                 humanoid,
                 root,
                 rig,
+                rig_key,
+                loose: Loose::default(),
                 r6,
                 shape,
                 hum: Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() },
@@ -354,14 +362,39 @@ impl Game {
                 continue;
             }
             if self.play.as_ref().and_then(|s| s.npcs.by_model.get(&model)).is_some_and(|n| n.view.as_ref().is_none_or(|v| v.stale)) {
+                let rig_key = rig::joints_key(&self.doc, model);
                 if let Some(s) = self.play.as_mut() {
                     npc_view(&self.doc, &mut s.npcs, model);
                     // Parts welded on (or taken off) since: the rig carries
-                    // them from their limbs (Rig::refresh_attached).
+                    // them from their limbs (Rig::refresh_attached). A joint
+                    // turned on or off, added or taken away (a ragdoll): the
+                    // rig is read again, as the player's is (`ensure_hum_body`).
                     if let Some(n) = s.npcs.by_model.get_mut(&model) {
+                        if n.rig_key != rig_key {
+                            n.rig_key = rig_key;
+                            n.rig = rig::Rig::read(&self.doc, model);
+                            n.transforms.clear();
+                        }
                         n.rig.refresh_attached(&self.doc, model);
                         n.rest = None;
                         n.posed_on = None;
+                    }
+                }
+                // The parts its joints no longer hold leave the body, keeping
+                // the velocity it had; the body is built from the rest.
+                let v = self.play.as_ref().and_then(|s| s.physics.humanoid_root(model)).map(|(_, v, _)| v);
+                let (freed, _) = self.update_loose(model);
+                if let Some(s) = self.play.as_mut() {
+                    if let Some(n) = s.npcs.by_model.get_mut(&model) {
+                        if let Some(view) = n.view.as_mut() {
+                            view.parts.retain(|r| !n.loose.parts.contains(r));
+                            view.verified = None;
+                        }
+                    }
+                    if let Some(v) = v {
+                        for r in &freed {
+                            s.physics.set_velocity(*r, v);
+                        }
                     }
                 }
             }
@@ -674,13 +707,32 @@ impl Game {
                     .map(|n| ustr(n))
                     .collect();
                 }
+                thread_local! {
+                    /// What a joint or constraint holds (rig::BodyJoints): a
+                    /// ragdoll turning a Motor6D off reads the rig again.
+                    static JOINT: Vec<rbx_dom_weak::Ustr> = [
+                        "Enabled", "State", "IsKinematic", "Part0", "Part1", "Part0Internal", "Part1Internal",
+                        "Attachment0", "Attachment1",
+                    ]
+                    .iter()
+                    .map(|n| ustr(n))
+                    .collect();
+                }
                 let name_key = ustr("Name");
-                MOTION.with(|motion| {
+                let doc = &self.doc;
+                let jointish = |r: Ref| {
+                    doc.class_of(r).is_some_and(|c| rustudio_core::body::is_rigid_joint(&c) || doc::is_a(&c, "Constraint"))
+                };
+                MOTION.with(|motion| JOINT.with(|joint| {
                     for m in list {
                         match m {
                             doc::Mark::Prop(r, name) => {
                                 let Some(&(model, part)) = npcs.member_of.get(&r) else { continue };
-                                let relevant = if part { !motion.contains(&name) } else { name == name_key };
+                                let relevant = if part {
+                                    !motion.contains(&name)
+                                } else {
+                                    name == name_key || (joint.contains(&name) && jointish(r))
+                                };
                                 if relevant {
                                     dirty.push(model);
                                 }
@@ -703,7 +755,7 @@ impl Game {
                             }
                         }
                     }
-                });
+                }));
             }
         }
         if mine_dirty {
@@ -717,7 +769,7 @@ impl Game {
                 // FallenPartsDestroyHeight while its original stayed hidden).
                 // A part that leaves the character goes back to the loose simulation.
                 if !ch.dead {
-                    let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).collect();
+                    let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).filter(|h| !ch.loose.parts.contains(h)).collect();
                     let mut changed: Vec<Ref> = Vec::new();
                     for r in &now {
                         if !s.physics.skip.contains(r) {
@@ -746,6 +798,51 @@ impl Game {
                 v.stale = true;
             }
         }
+    }
+
+    /// Moves a Humanoid's parts between its body and the loose simulation
+    /// as its joints hold them now (`rig::BodyJoints::loose`), for the
+    /// player's character (play_humanoid.rs `ensure_hum_body`) and every
+    /// other Humanoid (`npc_pre`) alike: a part its joints no longer hold to
+    /// the root (a ragdoll's limb) leaves the body, as a dead character's
+    /// parts do (`kill_character`), and comes back when they hold it again.
+    /// Worked out again only when the key over the model's joints and
+    /// constraints changes. Returns the parts freed and the parts joined.
+    pub(super) fn update_loose(&mut self, model: Ref) -> (Vec<Ref>, Vec<Ref>) {
+        let joints = rig::BodyJoints::read(&self.doc, model);
+        let Some(s) = self.play.as_mut() else { return Default::default() };
+        let player = s.character.as_ref().is_some_and(|c| c.model == model);
+        let loose = if player {
+            s.character.as_mut().filter(|c| !c.dead).map(|c| &mut c.loose)
+        } else {
+            s.npcs.by_model.get_mut(&model).map(|n| &mut n.loose)
+        };
+        let Some(loose) = loose.filter(|l| l.key != Some(joints.key)) else { return Default::default() };
+        loose.key = Some(joints.key);
+        let now = joints.loose();
+        if now == loose.parts {
+            return Default::default();
+        }
+        let freed: Vec<Ref> = now.difference(&loose.parts).copied().collect();
+        let joined: Vec<Ref> = loose.parts.difference(&now).copied().collect();
+        loose.parts = now;
+        s.physics.skip.retain(|x| !freed.contains(x));
+        s.physics.skip.extend(joined.iter().copied());
+        // The server's world simulates them; the client shows its copy of the
+        // player's through the interpolation buffer meanwhile (studio path,
+        // as `kill_character`).
+        if player && s.physics.studio.is_some() && s.client.is_some() {
+            for r in &freed {
+                s.handover.insert(*r, Default::default());
+                s.map.buffered.insert(*r);
+            }
+        }
+        for r in &joined {
+            s.handover.remove(r);
+            s.map.buffered.remove(r);
+        }
+        s.physics.refresh(freed.iter().chain(&joined).copied());
+        (freed, joined)
     }
 
     /// After the Animator: poses server-side AnimationController rigs and

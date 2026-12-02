@@ -1214,7 +1214,8 @@ fn is_rig_joint(class: &str) -> bool {
 }
 
 /// What `Rig::read` would build `model`'s joints from now, folded into one
-/// key: each rig joint that holds two parts, with its parts and frames. A
+/// key: each rig joint that names two parts, with its parts, frames and
+/// whether it holds them now (`body::joint_holds`). A
 /// key that changed means the rig read before is stale: a script rescaled
 /// the body (the joints' C0 / C1 or attachments moved), replaced a joint,
 /// or set an R15 AnimationConstraint's attachment after the character was
@@ -1225,7 +1226,7 @@ pub fn joints_key(doc: &Document, model: Ref) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for i in doc.dom.descendants_of(model).filter(|i| is_rig_joint(&i.class)) {
         let Some((p0, p1, c0, c1)) = joint_frames(doc, i.referent()) else { continue };
-        (i.referent(), p0, p1).hash(&mut h);
+        (i.referent(), p0, p1, rustudio_core::body::joint_holds(doc, i.referent())).hash(&mut h);
         for x in [c0, c1] {
             for f in x.pos.to_array().into_iter().chain(x.rot.to_cols_array()) {
                 f.to_bits().hash(&mut h);
@@ -1235,9 +1236,82 @@ pub fn joints_key(doc: &Document, model: Ref) -> u64 {
     h.finish()
 }
 
+/// A character's joints and constraints between two of its parts, as
+/// `(a, b, holds)`: every rigid joint, `holds` while it holds them as one
+/// body (`body::joint_holds`: enabled, and an AnimationConstraint only while
+/// IsKinematic), and every constraint (`body::constraint_parts`), which never
+/// does. `key` folds them and the root into one number, so a caller works
+/// `loose` out again only when it changes.
+pub struct BodyJoints {
+    pub key: u64,
+    root: Option<Ref>,
+    edges: Vec<(Ref, Ref, bool)>,
+}
+
+impl BodyJoints {
+    pub fn read(doc: &Document, model: Ref) -> BodyJoints {
+        use rustudio_core::body::{constraint_parts, is_rigid_joint, joint_holds, joint_parts};
+        use std::hash::{Hash, Hasher};
+        let root = doc.find_named(model, "HumanoidRootPart");
+        let is_part = |r: Ref| doc.is_ancestor(model, r) && doc.class_of(r).is_some_and(|k| doc::is_a(&k, "BasePart"));
+        let mut edges = Vec::new();
+        for i in doc.dom.descendants_of(model) {
+            let j = i.referent();
+            let pair = if is_rigid_joint(&i.class) {
+                joint_parts(doc, j).map(|(a, b)| (a, b, joint_holds(doc, j)))
+            } else {
+                constraint_parts(doc, j).map(|(a, b)| (a, b, false))
+            };
+            if let Some((a, b, holds)) = pair.filter(|(a, b, _)| a != b && is_part(*a) && is_part(*b)) {
+                edges.push((a, b, holds));
+            }
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (root, &edges).hash(&mut h);
+        BodyJoints { key: h.finish(), root, edges }
+    }
+
+    /// The parts of the character its joints no longer hold to its
+    /// HumanoidRootPart: parts joined to the root only through joints that
+    /// hold nothing now (a disabled Motor6D, a non-kinematic
+    /// AnimationConstraint) or through constraints (a ragdoll's
+    /// BallSocketConstraints), with whatever is welded to them. Roblox's
+    /// Humanoid acts on its root part's assembly; these are assemblies of
+    /// their own, simulated as loose bodies (they fall and swing on their
+    /// constraints), and `Rig::read` leaves their joints out by the same
+    /// test. A part no joint or constraint names stays with the body: at
+    /// spawn a joint can arrive after its parts.
+    pub fn loose(&self) -> std::collections::HashSet<Ref> {
+        let Some(root) = self.root else { return Default::default() };
+        let mut adj: HashMap<Ref, Vec<(Ref, bool)>> = HashMap::new();
+        for &(a, b, holds) in &self.edges {
+            adj.entry(a).or_default().push((b, holds));
+            adj.entry(b).or_default().push((a, holds));
+        }
+        let reach = |held_only: bool| {
+            let mut seen = std::collections::HashSet::from([root]);
+            let mut stack = vec![root];
+            while let Some(p) = stack.pop() {
+                for &(o, holds) in adj.get(&p).into_iter().flatten() {
+                    if (holds || !held_only) && seen.insert(o) {
+                        stack.push(o);
+                    }
+                }
+            }
+            seen
+        };
+        let held = reach(true);
+        reach(false).into_iter().filter(|r| !held.contains(r)).collect()
+    }
+}
+
 impl Rig {
-    /// Reads the Motor6Ds of a character, ordered from the root outward,
-    /// and attaches accessories by matching attachment names.
+    /// Reads the joints of a character that hold their parts now
+    /// (`body::joint_holds`), ordered from the root outward, and attaches
+    /// accessories by matching attachment names. A disabled joint or a
+    /// non-kinematic AnimationConstraint holds nothing (Roblox), so the
+    /// parts past it are left out of the rig's pose, as they are out of the
+    /// body (`BodyJoints::loose`).
     pub fn read(doc: &Document, model: Ref) -> Rig {
         let root = doc
             .find_named(model, "HumanoidRootPart")
@@ -1245,7 +1319,7 @@ impl Rig {
         let mut motors: Vec<Joint> = doc
             .dom
             .descendants_of(model)
-            .filter(|i| is_rig_joint(&i.class))
+            .filter(|i| is_rig_joint(&i.class) && rustudio_core::body::joint_holds(doc, i.referent()))
             .filter_map(|i| {
                 let r = i.referent();
                 let (part0, part1, c0, c1) = joint_frames(doc, r)?;
@@ -1703,6 +1777,49 @@ mod tests {
         let cf = |x: f32| Variant::CFrame(CFrame::new(Vector3::new(x, 0.5, 0.0), rbx_dom_weak::types::Matrix3::identity()));
         d.dom.get_by_ref_mut(a0).unwrap().properties.insert(ustr("CFrame"), cf(1.2));
         assert_ne!(joints_key(&d, m), full);
+    }
+
+    /// One test for what a character's body holds (`body::joint_holds`): a
+    /// limb past a non-kinematic AnimationConstraint or a disabled Motor6D,
+    /// and everything past it, is loose and out of the rig's pose, and back
+    /// in both once the joint holds again. Rig::read used to keep every
+    /// AnimationConstraint, so it posed a limb whose collider had left the
+    /// body. Each change moves the keys a caller re-reads on.
+    #[test]
+    fn rig_and_loose_parts_agree_on_what_the_body_holds() {
+        let check = |d: &Document, m: Ref, loose: &[&str], joints: usize| {
+            let mut got: Vec<String> = BodyJoints::read(d, m).loose().iter().map(|r| d.dom.get_by_ref(*r).unwrap().name.clone()).collect();
+            got.sort();
+            assert_eq!(got, loose);
+            let rig = Rig::read(d, m);
+            assert_eq!(rig.joints.len(), joints);
+            assert!(rig.joints.iter().all(|j| !loose.contains(&d.dom.get_by_ref(j.part1).unwrap().name.as_str())));
+        };
+        let set = |d: &mut Document, j: Ref, k: &str, v: bool| {
+            d.dom.get_by_ref_mut(j).unwrap().properties.insert(ustr(k), Variant::Bool(v));
+        };
+        let (mut d, m) = spawn(RigType::R15);
+        let hip = d.dom.descendants_of(m).find(|i| i.name == "LeftHip" && i.class == "Motor6D").unwrap().referent();
+        check(&d, m, &[], 15);
+        let (whole, rig_whole) = (BodyJoints::read(&d, m).key, joints_key(&d, m));
+        set(&mut d, hip, "Enabled", false);
+        check(&d, m, &["LeftFoot", "LeftLowerLeg", "LeftUpperLeg"], 12);
+        assert_ne!(BodyJoints::read(&d, m).key, whole);
+        assert_ne!(joints_key(&d, m), rig_whole);
+        set(&mut d, hip, "Enabled", true);
+        check(&d, m, &[], 15);
+        assert_eq!(BodyJoints::read(&d, m).key, whole);
+
+        assert_eq!(upgrade_rig(&mut d.dom, m), 15);
+        let shoulder = d.dom.descendants_of(m).find(|i| i.name == "RightShoulder" && i.class == "AnimationConstraint").unwrap().referent();
+        check(&d, m, &[], 15);
+        let (kinematic, rig_kinematic) = (BodyJoints::read(&d, m).key, joints_key(&d, m));
+        set(&mut d, shoulder, "IsKinematic", false);
+        check(&d, m, &["RightHand", "RightLowerArm", "RightUpperArm"], 12);
+        assert_ne!(BodyJoints::read(&d, m).key, kinematic);
+        assert_ne!(joints_key(&d, m), rig_kinematic);
+        set(&mut d, shoulder, "IsKinematic", true);
+        check(&d, m, &[], 15);
     }
 
     #[test]

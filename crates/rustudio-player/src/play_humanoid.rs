@@ -867,6 +867,13 @@ impl Game {
             }
         }
         let rig_key = rig::joints_key(&self.doc, model);
+        // Parts its joints no longer hold (a ragdoll's limbs) leave the body
+        // (play_npc.rs `update_loose`).
+        let v = self.play.as_ref().and_then(|s| s.physics.humanoid_root(model)).map(|(_, v, _)| v);
+        let (freed, _) = self.update_loose(model);
+        if let Some(ch) = self.play.as_ref().and_then(|s| s.character.as_ref()).filter(|c| c.model == model) {
+            parts.retain(|(r, _)| !ch.loose.parts.contains(r));
+        }
         let Some(s) = self.play.as_mut() else { return };
         // A joint that holds its parts now and didn't when the rig was read,
         // or one whose parts or frames changed (a script rescaling the body,
@@ -907,11 +914,18 @@ impl Game {
         }
         if s.physics.has_humanoid(model) {
             s.physics.refresh_humanoid(&self.doc, model, root, &parts);
-            return;
+        } else {
+            s.physics.add_humanoid(&self.doc, model, root, &parts);
+            if let Some(ch) = s.character.as_mut() {
+                ch.last_root = rustudio_render::scene::xform_of(&self.doc, root);
+            }
         }
-        s.physics.add_humanoid(&self.doc, model, root, &parts);
-        if let Some(ch) = s.character.as_mut() {
-            ch.last_root = rustudio_render::scene::xform_of(&self.doc, root);
+        // Freed parts keep the velocity the body had (their bodies are built
+        // on the next sync).
+        if let Some(v) = v {
+            for r in &freed {
+                s.physics.set_velocity(*r, v);
+            }
         }
     }
 

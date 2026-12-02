@@ -109,6 +109,18 @@ pub struct Character {
     /// Parts welded onto the body after it spawned (play_npc.rs `npc_journal`):
     /// taken out of the loose simulation while they hang from it.
     pub(crate) carried: HashSet<Ref>,
+    /// Parts its joints no longer hold to the root (play_npc.rs `update_loose`).
+    pub(crate) loose: Loose,
+}
+
+/// A Humanoid's parts its joints no longer hold to its root
+/// (`rig::BodyJoints::loose`: a ragdoll's limbs), out of its body and
+/// simulated as loose assemblies, with the `BodyJoints` key they were worked
+/// out for (play_npc.rs `update_loose`).
+#[derive(Default)]
+pub(crate) struct Loose {
+    pub(crate) key: Option<u64>,
+    pub(crate) parts: HashSet<Ref>,
 }
 
 /// FindLadder's period in a state, vtable : Running (and Landed,
@@ -2307,6 +2319,7 @@ impl Game {
             ladder_wait: 0,
             dynamic: Default::default(),
             carried: HashSet::new(),
+            loose: Loose::default(),
         };
         let mut ch = ch;
         let pose = character_pose(&ch, &HashMap::new());
@@ -6212,6 +6225,129 @@ mod character_weld_and_fall_tests {
             assert(p, "the welded part left the character")
             local d = (p.Position - ch.Head.Position).Magnitude
             assert(d < 0.5, "welded part " .. d .. " studs from the head")
+        "#), None);
+    }
+
+    /// The server ragdoll every test below uses (the ragdoll component's
+    /// steps): the rig's joints off, the root's partner welded to it,
+    /// BallSocketConstraints in the other joints' places, the body in the
+    /// Physics state, and the joints back on to stand it up again.
+    const RAGDOLL: &str = r#"
+            _G.ragdoll = function(ch, anchor)
+                local root = ch.HumanoidRootPart
+                local rec = { standing = root.Position.Y, motors = {}, extras = {} }
+                local physics = game:GetService("PhysicsService")
+                if not physics:IsCollisionGroupRegistered("Ragdoll") then
+                    physics:RegisterCollisionGroup("Ragdoll")
+                    physics:CollisionGroupSetCollidable("Ragdoll", "Ragdoll", false)
+                end
+                for _, p in ch:GetChildren() do
+                    if p:IsA("BasePart") then
+                        p.CollisionGroup = "Ragdoll"
+                        if p ~= root then p.CanCollide = true end
+                    end
+                end
+                for _, m in ch:GetDescendants() do
+                    if (m:IsA("Motor6D") or m:IsA("AnimationConstraint")) and m.Part0 and m.Part1 then
+                        table.insert(rec.motors, m)
+                        if m.Part0 == root or m.Part1 == root then
+                            local w = Instance.new("WeldConstraint")
+                            w.Part0 = root
+                            w.Part1 = if m.Part0 == root then m.Part1 else m.Part0
+                            w.Parent = root
+                            table.insert(rec.extras, w)
+                        else
+                            local a0 = m.Part0:FindFirstChild(m.Name .. "RigAttachment")
+                            local a1 = m.Part1:FindFirstChild(m.Name .. "RigAttachment")
+                            local s = Instance.new("BallSocketConstraint")
+                            s.Attachment0 = a0; s.Attachment1 = a1; s.Parent = m.Part1
+                            table.insert(rec.extras, s)
+                        end
+                        m.Enabled = false
+                    end
+                end
+                for _, s in ch:GetDescendants() do
+                    if s:IsA("BallSocketConstraint") and not table.find(rec.extras, s) and s.Enabled then
+                        s.Enabled = false
+                    end
+                end
+                assert(#rec.motors >= 10, "motors " .. #rec.motors)
+                root.CanCollide = false
+                root.Massless = true
+                ch.Humanoid.PlatformStand = true
+                ch.Humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+                if anchor then root.Anchored = true end
+                return rec
+            end
+            _G.push = function(ch)
+                local mass = 0
+                for _, p in ch:GetChildren() do
+                    if p:IsA("BasePart") then mass += p.Mass end
+                end
+                ch.UpperTorso:ApplyImpulseAtPosition(Vector3.new(0, 4, -20) * mass, ch.Head.Position)
+            end
+            _G.unragdoll = function(ch, rec)
+                local root = ch.HumanoidRootPart
+                for _, x in rec.extras do x:Destroy() end
+                for _, m in rec.motors do m.Enabled = true end
+                root.CanCollide = true
+                root.Massless = false
+                ch.Humanoid.PlatformStand = false
+                ch.Humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+            end
+"#;
+
+    /// Every Humanoid's body follows its joints, not only the player's: a
+    /// server ragdoll on an NPC (a copy of the player's character) falls over
+    /// with its limbs out of the root's assembly, and stands back up with
+    /// them rejoined once its Motor6Ds are on again. Before, only the
+    /// player's character let go of such limbs, so an NPC's stayed in its
+    /// upright body and froze there, and turning a Motor6D off never even
+    /// read its rig again.
+    #[test]
+    fn ragdolled_npc_falls_and_recovers() {
+        let mut game = with_floor();
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 60);
+        assert_eq!(game.run_luau(Side::Server, RAGDOLL), None);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local ch = game:GetService("Players"):GetPlayers()[1].Character
+            ch.Archivable = true
+            local npc = ch:Clone()
+            npc.Name = "Npc"
+            npc:PivotTo(ch:GetPivot() * CFrame.new(12, 0, 0))
+            npc.Parent = workspace
+            _G.npc = npc
+        "#), None);
+        tick(&mut game, 90);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local npc = _G.npc
+            assert(npc.UpperTorso.AssemblyRootPart == npc.HumanoidRootPart, "the NPC is not one body to start with")
+            assert(npc.UpperTorso.CFrame.UpVector.Y > 0.95, "the NPC is not standing")
+            _G.rec = _G.ragdoll(npc, false)
+            _G.push(npc)
+        "#), None);
+        tick(&mut game, 180);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local npc = _G.npc
+            assert(npc.UpperTorso.AssemblyRootPart ~= npc.HumanoidRootPart, "the limbs are still the root's assembly")
+            local up = npc.UpperTorso.CFrame.UpVector.Y
+            assert(up < 0.6, "the NPC did not fall over: UpVector.Y " .. up)
+            assert(npc.Head.Position.Y < _G.rec.standing, "head " .. npc.Head.Position.Y .. " above the standing root " .. _G.rec.standing)
+            _G.unragdoll(npc, _G.rec)
+        "#), None);
+        // (An NPC's ChangeState(GettingUp) isn't honoured yet, play_game.rs
+        // `change_state`: it gets up when FallingDown times out.)
+        tick(&mut game, 300);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local npc = _G.npc
+            for _, name in { "UpperTorso", "Head", "LeftLowerLeg", "RightHand" } do
+                assert(npc[name].AssemblyRootPart == npc.HumanoidRootPart, name .. " did not rejoin the body")
+            end
+            local up = npc.UpperTorso.CFrame.UpVector.Y
+            assert(up > 0.95, "the NPC did not stand back up: UpVector.Y " .. up)
+            assert(npc.Humanoid:GetState() == Enum.HumanoidStateType.Running, tostring(npc.Humanoid:GetState()))
+            assert(npc.Head.Position.Y > npc.HumanoidRootPart.Position.Y, "the head is not above the root")
         "#), None);
     }
 

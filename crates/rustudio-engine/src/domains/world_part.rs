@@ -104,7 +104,7 @@ fn kind_of(class: &str) -> u8 {
 }
 
 /// What joint `r` (of `kind` 2 or 3, under `ws`) adds as the document has it now.
-fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
+fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8) -> JointRec {
     let mut rec = JointRec::default();
     let pair = if kind == 2 {
         (refp(d, r, "Part0"), refp(d, r, "Part1"))
@@ -123,15 +123,13 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
         }
     }
     if let (Some(a), Some(b)) = pair {
-        // A kinematic AnimationConstraint (the avatar joint upgrade's rig
+        // body::joint_holds, the test a Humanoid's rig and body use too: a
+        // kinematic AnimationConstraint (the avatar joint upgrade's rig
         // joint) holds its parts rigidly, like a Motor6D; non-kinematic
         // AnimationConstraints (Studio's default IsKinematic=false) are soft
         // spring constraints between separate assemblies.
-        let kinematic_ac = class == "AnimationConstraint"
-            && boolp(d, r, "IsKinematic", false);
         if a != b
-            && (rigid_joint(class) || kinematic_ac)
-            && rustudio_core::body::joint_enabled(d, r)
+            && rustudio_core::body::joint_holds(d, r)
             && is_part(d, a)
             && is_part(d, b)
             && d.is_ancestor(ws, a)
@@ -265,7 +263,7 @@ fn build(d: &Document) -> Graph {
             continue;
         }
         let r = inst.referent();
-        let rec = joint_rec(d, ws, r, kind, class.as_str());
+        let rec = joint_rec(d, ws, r, kind);
         if let Some((a, b)) = rec.edge {
             g.best.entry(a).or_insert(r);
             g.best.entry(b).or_insert(r);
@@ -472,7 +470,7 @@ impl Graph {
             if let (Some(ws), Some(inst)) = (ws, d.dom.get_by_ref(j)) {
                 let kind = kind_of(inst.class.as_str());
                 if kind >= 2 && d.is_ancestor(ws, j) {
-                    let rec = joint_rec(d, ws, j, kind, inst.class.as_str());
+                    let rec = joint_rec(d, ws, j, kind);
                     new = rec.edge;
                     if let Some((a, b)) = rec.edge {
                         dp.insert(a);

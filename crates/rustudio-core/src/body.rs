@@ -69,6 +69,39 @@ pub fn is_rigid_joint_inst(doc: &Document, j: Ref) -> bool {
     is_rigid_joint(class.as_str())
 }
 
+/// Whether joint `j` holds its two parts as one rigid body now: an enabled
+/// rigid joint, an AnimationConstraint only while IsKinematic
+/// ([`is_rigid_joint_inst`]). The one test for what an assembly is built
+/// from and what a Humanoid's body holds: the engine's assemblies
+/// (world_part.rs `joint_rec`), a character's rig (`Rig::read`) and the
+/// parts that leave its body (`rig::BodyJoints::loose`) all ask it, so a
+/// rig never poses a limb its assembly no longer holds.
+pub fn joint_holds(doc: &Document, j: Ref) -> bool {
+    is_rigid_joint_inst(doc, j) && joint_enabled(doc, j)
+}
+
+/// The two parts a constraint connects through its Attachment0 and
+/// Attachment1 (BallSocketConstraint, RopeConstraint, AlignPosition …),
+/// enabled or not. None for a NoCollisionConstraint, a constraint missing
+/// either attachment, and an AlignPosition or AlignOrientation in
+/// OneAttachment mode, which ignores Attachment1 (Mode unset is taken as
+/// TwoAttachment, as the physics reads it).
+pub fn constraint_parts(doc: &Document, j: Ref) -> Option<(Ref, Ref)> {
+    let class = doc.class_of(j)?;
+    let class = class.as_str();
+    if !doc::is_a(class, "Constraint") || class == "NoCollisionConstraint" {
+        return None;
+    }
+    if matches!(class, "AlignPosition" | "AlignOrientation") && matches!(doc.prop(j, "Mode"), Some(Variant::Enum(e)) if e.to_u32() == 0) {
+        return None;
+    }
+    let part = |k: &str| match doc.prop(j, k) {
+        Some(Variant::Ref(a)) if a.is_some() => attachment_part(doc, a),
+        _ => None,
+    };
+    Some((part("Attachment0")?, part("Attachment1")?))
+}
+
 /// Whether a joint or constraint is on. WeldConstraint never saves or
 /// replicates `Enabled`: a file and the Team Create wire carry `State`
 /// (Studio saves 3 for an enabled weld and 0 for a disabled one; the live
