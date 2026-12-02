@@ -580,6 +580,9 @@ pub mod gpu_check {
             };
             r.render(&rs, [320, 180], &frame);
             r.draw_world_gui(&rs, (0, None), &[], Some(&test_fx), None);
+            if device.limits().max_storage_buffers_per_shader_stage == 0 {
+                assert!(r.world_gui.iter().any(Option::is_some), "world GUIs and effects weren't drawn from uniform arrays");
+            }
             r.finish_frame(&rs);
         }
         // The env probe's faces and a ViewportFrame: drawn with the startup
@@ -5569,15 +5572,14 @@ impl Renderer {
         tone_curve: Option<[f32; 5]>,
     ) {
         let Some(t) = self.target.as_ref().filter(|_| self.post_due) else { return };
-        // WorldGuiPass binds read-only storage buffers in the vertex stage
-        // (local lights + glass list). WebGL2 lacks VERTEX_STORAGE, so skip
-        // creating the pipeline there to avoid validation errors.
-        if !rs
-            .adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
-            || rs.device.limits().max_storage_buffers_per_shader_stage < 3
+        // WorldGuiPass reads the local lights and glass list in the vertex
+        // stage: from storage buffers where the device has any, else from
+        // fixed uniform arrays (WebGL2, OpenGL 4.0). A device with storage
+        // buffers it can't read there (no VERTEX_STORAGE, or fewer than the
+        // three bindings) has neither, so nothing is drawn.
+        let storage = rs.device.limits().max_storage_buffers_per_shader_stage;
+        if storage > 0
+            && (!rs.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) || storage < 3)
         {
             return;
         }
