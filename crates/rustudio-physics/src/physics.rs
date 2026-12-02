@@ -7921,6 +7921,81 @@ mod tests {
         }
     }
 
+    /// A row of blocks on a plate, each joined to the next by a
+    /// BallSocketConstraint, left to fall asleep. Returns the blocks.
+    fn asleep_socket_chain(doc: &mut Document, n: usize) -> (Physics, Vec<Ref>) {
+        let ws = doc.workspace().unwrap();
+        let bp = doc.find_named(ws, "Baseplate").unwrap();
+        doc.dom.destroy(bp);
+        let width = 3.0 * n as f32 + 4.0;
+        doc.dom.insert(ws, part("Plate", Vec3::new(0.0, 9.0, 0.0), true).with_property("Size", Vector3::new(width, 2.0, 8.0)));
+        let x0 = -1.5 * (n as f32 - 1.0);
+        let blocks: Vec<Ref> = (0..n).map(|i| doc.dom.insert(ws, part("Block", Vec3::new(x0 + 3.0 * i as f32, 11.0, 0.0), false))).collect();
+        let att = |doc: &mut Document, on: Ref, x: f32| {
+            doc.dom.insert(on, InstanceBuilder::new("Attachment").with_property("CFrame", CFrame::new(Vector3::new(x, 0.0, 0.0), CFrame::identity().orientation)))
+        };
+        for pair in blocks.windows(2) {
+            let a0 = att(doc, pair[0], 1.5);
+            let a1 = att(doc, pair[1], -1.5);
+            doc.dom.insert(pair[1], InstanceBuilder::new("BallSocketConstraint").with_property("Attachment0", a0).with_property("Attachment1", a1));
+        }
+        let mut p = Physics::new(doc);
+        for _ in 0..900 {
+            run(&mut p, doc, 1);
+            if blocks.iter().all(|b| body_asleep(&p, *b)) {
+                return (p, blocks);
+            }
+        }
+        panic!("the chain never fell asleep on the plate");
+    }
+
+    fn body_asleep(p: &Physics, r: Ref) -> bool {
+        let id = p.parts.get(&r).and_then(|pb| pb.asm).expect("dynamic");
+        p.world.bodies.get(p.asms[&id].body).is_some_and(|b| b.is_sleeping())
+    }
+
+    /// Studio solver: a push on one asleep body of a chain held by BallSocketConstraints
+    /// wakes the bodies it is jointed to as well, so the chain moves (a flinch on a
+    /// settled ragdoll limb). The wake used to spread over contacts only: the middle
+    /// block woke alone, its asleep neighbours held both of its sockets in place and
+    /// the push was gone in a step.
+    #[test]
+    fn push_on_asleep_jointed_chain_wakes_its_neighbours() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let mut doc = Document::new_place();
+        let (mut p, blocks) = asleep_socket_chain(&mut doc, 3);
+        let y0 = pos_of(&doc, blocks[1]).y;
+        let side0 = pos_of(&doc, blocks[0]).y;
+        p.set_velocity(blocks[1], Vec3::new(0.0, 20.0, 0.0));
+        let (mut top, mut side) = (y0, side0);
+        for _ in 0..20 {
+            run(&mut p, &mut doc, 1);
+            top = top.max(pos_of(&doc, blocks[1]).y);
+            side = side.max(pos_of(&doc, blocks[0]).y);
+        }
+        assert!(top > y0 + 0.15, "the pushed block rose to {top} (was {y0})");
+        assert!(side > side0 + 0.01, "its neighbour was pulled up to {side} (was {side0})");
+    }
+
+    /// Studio solver: the wake crosses a whole mechanism, however long. A
+    /// push on the first of 12 asleep socketed blocks wakes the 12th in the
+    /// same step. Constraint hops used to spend the contact wake depth
+    /// (OptimizedContactWakeDepth, 8), so the wake stopped at the 9th block.
+    #[test]
+    fn push_wakes_every_link_of_a_long_asleep_chain() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let mut doc = Document::new_place();
+        let (mut p, blocks) = asleep_socket_chain(&mut doc, 12);
+        p.set_velocity(blocks[0], Vec3::new(0.0, 20.0, 0.0));
+        run(&mut p, &mut doc, 1);
+        let asleep: Vec<usize> = (0..blocks.len()).filter(|i| body_asleep(&p, blocks[*i])).collect();
+        assert!(asleep.is_empty(), "links still asleep after the push (0 is the pushed one): {asleep:?}");
+    }
+
     #[test]
     fn welded_parts_fall_as_one_assembly_and_anchoring_holds_them() {
         let mut doc = Document::new_place();

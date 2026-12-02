@@ -279,6 +279,12 @@ pub struct SleepStage {
     /// (StudioSolver::support_changed), and terrain regions that changed (`regions`).
     pub support: rustc_hash::FxHashSet<rapier3d::prelude::ColliderHandle>,
     pub regions: Vec<(Vec3, Vec3)>,
+    /// Body → the bodies an in-world constraint joins it to, built at most once
+    /// a tick, the first time a wake needs it (`wake_spread`).
+    jointed: rustc_hash::FxHashMap<rapier3d::prelude::RigidBodyHandle, Vec<rapier3d::prelude::RigidBodyHandle>>,
+    jointed_built: bool,
+    /// `wake_spread`'s deepest depth queued per slot.
+    queued: rustc_hash::FxHashMap<u32, i32>,
 }
 
 /// What the stage reads about the world besides the bodies.
@@ -328,6 +334,7 @@ impl SleepStage {
     /// state-2 bodies go awake; solvedThisTick is cleared for awake bodies.
     pub fn pre_contact(&mut self, b: &mut BodySet, w: &World, phase: u8) {
         self.changed.clear();
+        self.jointed_built = false;
         self.any_asleep = false;
         for s in 0..b.len() {
             if b.flags[s] & flag::DYNAMIC == 0 {
@@ -480,10 +487,32 @@ impl SleepStage {
 
     /// Studio: wake `s`, then for each active contact of it: an awake
     /// partner is touched, an asleep one within depth is woken with
-    /// depth − 1.
+    /// depth − 1. The bodies an in-world constraint joins it to (a
+    /// BallSocketConstraint, a HingeConstraint …) are woken the same way but
+    /// keep the depth, so a woken assembly wakes its whole mechanism, and the
+    /// contact depth counts on from each of them (estimated: Roblox's sleep
+    /// page has an asleep assembly that shares a constraint with an awake one
+    /// sleep-check and wake on its neighbour's velocity; without these edges
+    /// a poked ragdoll limb woke alone and its asleep neighbours held it like
+    /// anchored parts). A slot reached again at a greater depth spreads again
+    /// from there.
     fn wake_spread(&mut self, b: &mut BodySet, w: &World, s0: u32, depth: i32, phase: u8, keep_rapier_v: bool) {
+        if !self.jointed_built {
+            self.jointed_built = true;
+            self.jointed.clear();
+            for inst in w.joints.insts.iter().flatten() {
+                if let (true, Some(x), Some(y)) = (inst.in_world, inst.a.body, inst.b.body) {
+                    if x != y {
+                        self.jointed.entry(x).or_default().push(y);
+                        self.jointed.entry(y).or_default().push(x);
+                    }
+                }
+            }
+        }
         self.bfs.clear();
+        self.queued.clear();
         self.bfs.push((s0, depth));
+        self.queued.insert(s0, depth);
         let mut k = 0;
         while k < self.bfs.len() {
             let (s, d) = self.bfs[k];
@@ -491,7 +520,7 @@ impl SleepStage {
             if st(b, s as usize).state != AWAKE {
                 wake(b, s as usize, phase, keep_rapier_v && s == s0, &mut self.changed);
             }
-            if d < 0 {
+            if d < 0 || self.queued.get(&s).is_some_and(|q| *q > d) {
                 continue;
             }
             let h = b.handle[s as usize];
@@ -510,11 +539,26 @@ impl SleepStage {
                 }
                 match st(b, o as usize).state {
                     AWAKE => st_mut(b, o as usize).touch(),
-                    _ if d > 0 && !self.bfs.iter().any(|x| x.0 == o) => {
+                    _ if d > 0 && self.queued.get(&o).is_none_or(|q| *q < d - 1) => {
                         if std::env::var_os("RUSTUDIO_SOLVER_SLEEP_TRACE").is_some() {
                             eprintln!("spread {s} -> {o} via {:?}", m.key);
                         }
+                        self.queued.insert(o, d - 1);
                         self.bfs.push((o, d - 1))
+                    }
+                    _ => {}
+                }
+            }
+            for &oh in self.jointed.get(&h).into_iter().flatten() {
+                let o = b.slot(oh);
+                if !dynamic(b, o) || o == s {
+                    continue;
+                }
+                match st(b, o as usize).state {
+                    AWAKE => st_mut(b, o as usize).touch(),
+                    _ if self.queued.get(&o).is_none_or(|q| *q < d) => {
+                        self.queued.insert(o, d);
+                        self.bfs.push((o, d));
                     }
                     _ => {}
                 }
