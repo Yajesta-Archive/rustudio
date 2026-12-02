@@ -20,7 +20,9 @@
 //!
 //! Network ownership: no clients own anything in a Run session; the API
 //! keeps Studio's checks and messages, remembers SetNetworkOwner /
-//! SetNetworkOwnershipAuto per assembly, and a player's character answers
+//! SetNetworkOwnershipAuto for every assembly of the mechanism the call
+//! reaches (kept per part through splits and rejoins,
+//! `settle_network_owners`), and a player's character answers
 //! its player under automatic ownership; loose assemblies go to the closest
 //! player within its simulation radius (`auto_owner`).
 
@@ -913,6 +915,34 @@ impl Graph {
     pub fn joints_of(&self, r: Ref) -> Vec<Ref> {
         self.joints.get(&r).cloned().unwrap_or_default()
     }
+
+    /// The parts of `r`'s mechanism: its assembly and every assembly joined
+    /// to it, directly or through others, by a constraint that joins a
+    /// mechanism (`body::joins_mechanism`: an enabled mechanical constraint
+    /// such as a BallSocketConstraint; a disabled Motor6D or a VectorForce
+    /// joins nothing). Anchored parts included.
+    pub fn mechanism(&self, d: &Document, r: Ref) -> Vec<Ref> {
+        let mut done: HashSet<Ref> = HashSet::new();
+        let mut parts = Vec::new();
+        let mut queue = VecDeque::from([r]);
+        while let Some(p) = queue.pop_front() {
+            if done.contains(&p) {
+                continue;
+            }
+            for m in self.assembly(p) {
+                done.insert(m);
+                parts.push(m);
+                for j in self.joints.get(&m).into_iter().flatten() {
+                    let Some(rec) = self.recs.get(j) else { continue };
+                    if rec.atts.is_empty() || !rustudio_core::body::joins_mechanism(d, *j) {
+                        continue;
+                    }
+                    queue.extend(rec.named.iter().copied().filter(|o| !done.contains(o)));
+                }
+            }
+        }
+        parts
+    }
     pub fn has_joints(&self, r: Ref) -> bool {
         self.joints.contains_key(&r)
     }
@@ -1396,33 +1426,123 @@ fn outer(a: Vec3, b: Vec3) -> Mat3 {
 
 // ------------------------------------------------------ network ownership
 
-#[derive(Clone, Copy)]
-struct Owner {
-    player: Ref,
-    auto: bool,
-}
-
 thread_local! {
-    /// (document id, assembly root) → what SetNetworkOwner* last said.
-    static OWNERS: RefCell<HashMap<(u64, Ref), Owner>> = RefCell::new(HashMap::new());
+    /// (document id, part) → the owner a script gave it with SetNetworkOwner
+    /// (Ref::none(): the server), for every part of every assembly the call
+    /// reached; automatic ownership is no entry. Kept per part so it
+    /// outlives a split (`settle_network_owners`).
+    static OWNERS: RefCell<HashMap<(u64, Ref), Ref>> = RefCell::new(HashMap::new());
+    /// (document id) → the unanchored assembly roots with a script-set owner,
+    /// and that owner, as `settle_network_owners` last found them.
+    static OWNED_ROOTS: RefCell<HashMap<u64, Vec<(Ref, Ref)>>> = RefCell::new(HashMap::new());
     /// (document id, model) → SetIdentityOrientation's rotation.
     static IDENTITY: RefCell<HashMap<(u64, Ref), Mat3>> = RefCell::new(HashMap::new());
+}
+
+/// Brings script-set ownership up to date with the assemblies as they are
+/// now. Play calls it once a frame, and every SetNetworkOwner* call does.
+/// Roblox (network ownership page) keeps ownership per assembly; here:
+/// - A split keeps it: every part of the assembly carries the owner, so
+///   each new assembly (a ragdoll's limb its Motor6D let go of) has it, and
+///   a part joined to an owned assembly takes that assembly's owner.
+/// - A rejoin drops it: a part whose assembly's root says otherwise (or
+///   nothing) gives up its own, so it does not come back on the next split.
+/// - Anchoring a lone assembly (no other assembly in its mechanism) loses
+///   it: "Upon unanchoring the same assembly, its previous ownership state
+///   is lost and it reverts to automatic". Anchored inside a broader
+///   mechanism, it is kept and `revert`s when unanchored, as the page says.
+/// - A part destroyed or taken out of Workspace drops it.
+pub fn settle_network_owners(d: &Document) {
+    let set: HashMap<Ref, Ref> = OWNERS.with(|o| o.borrow().iter().filter(|((id, _), _)| *id == d.id).map(|((_, p), w)| (*p, *w)).collect());
+    if set.is_empty() {
+        OWNED_ROOTS.with(|o| o.borrow_mut().remove(&d.id));
+        return;
+    }
+    let (drop, add, roots) = with_graph(d, |g| {
+        let mut drop: Vec<Ref> = Vec::new();
+        let mut add: Vec<(Ref, Ref)> = Vec::new();
+        let mut roots: Vec<(Ref, Ref)> = Vec::new();
+        for (&p, &w) in &set {
+            if !in_workspace(d, p) {
+                drop.push(p);
+                continue;
+            }
+            if g.grounded(d, p) {
+                if g.mechanism(d, p).len() == g.assembly(p).len() {
+                    drop.push(p);
+                }
+                continue;
+            }
+            let root = g.root(d, p);
+            if root != p {
+                if set.get(&root) != Some(&w) {
+                    drop.push(p);
+                }
+                continue;
+            }
+            roots.push((root, w));
+            add.extend(g.assembly(root).into_iter().filter(|m| !set.contains_key(m)).map(|m| (m, w)));
+        }
+        (drop, add, roots)
+    });
+    OWNERS.with(|o| {
+        let mut o = o.borrow_mut();
+        for p in drop {
+            o.remove(&(d.id, p));
+        }
+        for (p, w) in add {
+            o.insert((d.id, p), w);
+        }
+    });
+    OWNED_ROOTS.with(|o| o.borrow_mut().insert(d.id, roots));
+}
+
+/// The owner a script set for the assembly whose root is `root`, if any.
+fn set_owner_of(d: &Document, root: Ref) -> Option<Ref> {
+    OWNERS.with(|o| o.borrow().get(&(d.id, root)).copied())
+}
+
+/// SetNetworkOwner (`Some(owner)`) / SetNetworkOwnershipAuto (None) on
+/// `root`'s assembly. Roblox (network ownership page): "If a physics-based
+/// mechanism has no anchored parts, setting ownership on an assembly within
+/// that mechanism sets the same ownership for every assembly in the
+/// mechanism" (`Graph::mechanism`); with an anchored part in it, only the
+/// caller's assembly.
+fn set_owner(d: &Document, root: Ref, owner: Option<Ref>) {
+    let parts = with_graph(d, |g| {
+        let m = g.mechanism(d, root);
+        if m.iter().any(|p| g.grounded(d, *p)) { g.assembly(root) } else { m }
+    });
+    OWNERS.with(|o| {
+        let mut o = o.borrow_mut();
+        for p in parts {
+            match owner {
+                Some(w) => o.insert((d.id, p), w),
+                None => o.remove(&(d.id, p)),
+            };
+        }
+    });
+    settle_network_owners(d);
+}
+
+fn owned_roots(doc_id: u64, keep: impl Fn(Ref) -> bool) -> Vec<Ref> {
+    OWNED_ROOTS.with(|o| o.borrow().get(&doc_id).map(|v| v.iter().filter(|(_, w)| keep(*w)).map(|(r, _)| *r).collect()).unwrap_or_default())
 }
 
 /// The assembly roots a script gave to a player with SetNetworkOwner (the
 /// client simulates them: physics_humanoid.rs `set_owned_movers`).
 pub fn player_owned_roots(doc_id: u64) -> Vec<Ref> {
-    OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player.is_some()).map(|((_, r), _)| *r).collect())
+    owned_roots(doc_id, |w| w.is_some())
 }
 
 /// The assembly roots a script gave `player` (SetNetworkOwner(player)).
 pub fn player_owned_roots_of(doc_id: u64, player: Ref) -> Vec<Ref> {
-    OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player == player).map(|((_, r), _)| *r).collect())
+    owned_roots(doc_id, |w| w.is_some() && w == player)
 }
 
 /// The assembly roots a script kept on the server with SetNetworkOwner(nil).
 pub fn server_owned_roots(doc_id: u64) -> Vec<Ref> {
-    OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player.is_none()).map(|((_, r), _)| *r).collect())
+    owned_roots(doc_id, |w| w.is_none())
 }
 
 const NO_WS: &str = "Can only call Network Ownership API on a part that is descendent of Workspace";
@@ -1641,7 +1761,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 let d = w.d();
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 let player = if d.class_of(who).is_some_and(|c| c == "Player") { who } else { Ref::none() };
-                OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player, auto: false }));
+                set_owner(d, root, Some(player));
                 none()
             })()
         }
@@ -1650,31 +1770,30 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 let w = world(lua)?;
                 let d = w.d();
                 let root = ownership_check(d, this).map_err(rt_err)?;
-                OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player: Ref::none(), auto: true }));
+                set_owner(d, root, None);
                 none()
             })()
         }
         "GetNetworkOwner" | "GetNetworkOwnershipAuto" if part => {
             (|| {
-                let (owner, doc_id, root) = {
+                let (owner, set) = {
                     let w = world(lua)?;
                     let d = w.d();
                     let root = ownership_check(d, this).map_err(rt_err)?;
-                    let set = OWNERS.with(|o| o.borrow().get(&(d.id, root)).copied());
+                    let set = set_owner_of(d, root);
                     let owner = match set {
-                        Some(o) if !o.auto => o.player,
-                        _ if in_dead_character(d, this) => Ref::none(),
-                        _ => character_owner(d, this)
+                        Some(o) => o,
+                        None if in_dead_character(d, this) => Ref::none(),
+                        None => character_owner(d, this)
                             .or_else(|| auto_owner(&w, d, root))
                             .unwrap_or_else(Ref::none),
                     };
-                    (owner, d.id, root)
+                    (owner, set)
                 };
                 if name == "GetNetworkOwner" {
                     inst_value(lua, owner).and_then(one)
                 } else {
-                    let auto = OWNERS.with(|o| o.borrow().get(&(doc_id, root)).is_none_or(|o| o.auto));
-                    one(Value::Boolean(auto))
+                    one(Value::Boolean(set.is_none()))
                 }
             })()
         }
@@ -2624,6 +2743,101 @@ mod tests {
             let last: i64 = rt.lua.globals().get("last").unwrap_or(0);
             assert!(diff.is_empty(), "step {i} (kind {last}): {}", diff.join("\n"));
         }
+    }
+
+    /// Roblox (network ownership page): setting ownership on an assembly of a
+    /// mechanism with no anchored part sets it for every assembly in it,
+    /// through mechanical constraints only; an anchored part keeps the call
+    /// to the caller's assembly. Ownership set while assemblies are one
+    /// stays with each part when they split, gives way to the assembly a
+    /// part rejoins, and is lost when a lone assembly is anchored.
+    #[test]
+    fn network_ownership_spans_the_mechanism_and_survives_splits() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let run = |src: &str| rt.lua.load(src).exec().unwrap();
+        let settle = || settle_network_owners(world(&rt.lua).unwrap().d());
+        run(r#"
+            local function part(x)
+                local p = Instance.new("Part")
+                p.Position = Vector3.new(x, 10, 0)
+                p.Parent = workspace
+                return p
+            end
+            local function link(class, a, b)
+                local a0 = Instance.new("Attachment"); a0.Parent = a
+                local a1 = Instance.new("Attachment"); a1.Parent = b
+                local s = Instance.new(class)
+                s.Attachment0 = a0; s.Attachment1 = a1; s.Parent = a
+                return s
+            end
+            _G.part, _G.link = part, link
+            local root, welded, limb, hand, apart, pushed = part(0), part(1), part(2), part(3), part(4), part(6)
+            local w = Instance.new("WeldConstraint"); w.Part0 = root; w.Part1 = welded; w.Parent = root
+            link("BallSocketConstraint", welded, limb)
+            link("RopeConstraint", limb, hand)
+            local m = Instance.new("Motor6D"); m.Part0 = hand; m.Part1 = apart; m.Enabled = false; m.Parent = hand
+            local f = link("AlignPosition", hand, pushed); f.Mode = Enum.PositionAlignmentMode.TwoAttachment
+            root:SetNetworkOwner(nil)
+            for _, p in { root, welded, limb, hand } do
+                assert(p:GetNetworkOwnershipAuto() == false, p.Position.X .. " still automatic")
+            end
+            assert(apart:GetNetworkOwnershipAuto() == true, "a disabled Motor6D joined a mechanism")
+            assert(pushed:GetNetworkOwnershipAuto() == true, "an AlignPosition joined a mechanism")
+            limb:SetNetworkOwnershipAuto()
+            assert(root:GetNetworkOwnershipAuto() == true and hand:GetNetworkOwnershipAuto() == true, "auto did not span the mechanism")
+            apart.Anchored = true
+            m.Enabled = true
+            local s = link("BallSocketConstraint", hand, part(5))
+            limb:SetNetworkOwner(nil)
+            assert(limb:GetNetworkOwnershipAuto() == false, "the caller's assembly kept auto")
+            assert(root:GetNetworkOwnershipAuto() == true, "ownership crossed a mechanism holding an anchored part")
+            s:Destroy()
+            m:Destroy()
+            limb:SetNetworkOwnershipAuto()
+
+            -- Set while welded into one assembly, then split: each part keeps it.
+            local a, b, c = part(20), part(21), part(22)
+            local wab = Instance.new("WeldConstraint"); wab.Part0 = a; wab.Part1 = b; wab.Parent = a
+            local wbc = Instance.new("WeldConstraint"); wbc.Part0 = b; wbc.Part1 = c; wbc.Parent = b
+            a:SetNetworkOwner(nil)
+            wbc.Enabled = false
+            assert(c.AssemblyRootPart == c, "c did not split off")
+            assert(c:GetNetworkOwnershipAuto() == false, "the split-off part went back to automatic")
+            _G.split = { a = a, b = b, c = c, wbc = wbc }
+        "#);
+        settle();
+        run(r#"
+            local s = _G.split
+            assert(s.c:GetNetworkOwnershipAuto() == false, "settling dropped the split-off part's owner")
+            -- Back in a's assembly and handed back to automatic there; split
+            -- again, c must not bring its old owner back.
+            s.wbc.Enabled = true
+            s.a:SetNetworkOwnershipAuto()
+            s.wbc.Enabled = false
+            assert(s.c:GetNetworkOwnershipAuto() == true, "a rejoined part kept its old owner")
+            -- A part joined to an owned assembly takes its owner with it when it leaves.
+            s.a:SetNetworkOwner(nil)
+            local d = _G.part(23)
+            local wd = Instance.new("WeldConstraint"); wd.Part0 = s.b; wd.Part1 = d; wd.Parent = s.b
+            _G.split.d, _G.split.wd = d, wd
+        "#);
+        settle();
+        run(r#"
+            local s = _G.split
+            s.wd.Enabled = false
+            assert(s.d:GetNetworkOwnershipAuto() == false, "a part that joined an owned assembly left without its owner")
+            -- A lone assembly anchored loses its owner: unanchored, it is automatic.
+            s.a.Anchored = true
+        "#);
+        settle();
+        run(r#"
+            local s = _G.split
+            s.a.Anchored = false
+            assert(s.a:GetNetworkOwnershipAuto() == true, "an anchored lone assembly kept its owner")
+            assert(s.d:GetNetworkOwnershipAuto() == false, "anchoring a's assembly reached d, which had split off")
+        "#);
     }
 
     #[test]

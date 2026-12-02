@@ -102,6 +102,36 @@ pub fn constraint_parts(doc: &Document, j: Ref) -> Option<(Ref, Ref)> {
     Some((part("Attachment0")?, part("Attachment1")?))
 }
 
+/// Whether constraint `j` joins the assemblies of its two parts into one
+/// mechanism (network ownership set on one of them reaches the other):
+/// an enabled mechanical constraint between two parts. Roblox's physics
+/// overview names the mechanical constraints (BallSocket, Hinge,
+/// Prismatic, Cylindrical, Spring, TorsionSpring, Universal, Rope, Rod,
+/// Plane) as what mechanisms are built from; mover and force constraints
+/// (AlignPosition, LinearVelocity, VectorForce, LineForce, Torque …) only
+/// push parts and join nothing. A non-kinematic AnimationConstraint, a
+/// physical spring between two parts, is taken to join them too
+/// (estimated). Rigid joints are not here: they make one assembly
+/// ([`joint_holds`]).
+pub fn joins_mechanism(doc: &Document, j: Ref) -> bool {
+    let Some(class) = doc.class_of(j) else { return false };
+    let mechanical = matches!(
+        class.as_str(),
+        "BallSocketConstraint"
+            | "HingeConstraint"
+            | "PrismaticConstraint"
+            | "CylindricalConstraint"
+            | "SpringConstraint"
+            | "TorsionSpringConstraint"
+            | "UniversalConstraint"
+            | "RopeConstraint"
+            | "RodConstraint"
+            | "PlaneConstraint"
+            | "AnimationConstraint"
+    );
+    mechanical && !is_rigid_joint_inst(doc, j) && joint_enabled(doc, j) && constraint_parts(doc, j).is_some()
+}
+
 /// Whether a joint or constraint is on. WeldConstraint never saves or
 /// replicates `Enabled`: a file and the Team Create wire carry `State`
 /// (Studio saves 3 for an enabled weld and 0 for a disabled one; the live

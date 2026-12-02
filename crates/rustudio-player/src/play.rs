@@ -3567,6 +3567,9 @@ impl Game {
         }
         // 2. Character (owned by the client: written to both DataModels).
         let sc = rustudio_core::bench::scope("p2_character");
+        // Script-set network ownership follows the assemblies this frame
+        // starts with (a ragdoll's split limbs keep it).
+        rustudio_engine::runtime::domains::world::part::settle_network_owners(&self.doc);
         let mut hum_out: Option<hum_glue::HumFrameOut> = None;
         if mode == RunMode::Play && self.play_has_character()
             && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
@@ -6348,6 +6351,86 @@ mod character_weld_and_fall_tests {
             assert(up > 0.95, "the NPC did not stand back up: UpVector.Y " .. up)
             assert(npc.Humanoid:GetState() == Enum.HumanoidStateType.Running, tostring(npc.Humanoid:GetState()))
             assert(npc.Head.Position.Y > npc.HumanoidRootPart.Position.Y, "the head is not above the root")
+        "#), None);
+    }
+
+    /// A ragdoll on the player's character, in the order a game's script
+    /// usually goes: the root given to the server while the character is
+    /// whole, then the joints turned off. Roblox (network ownership page):
+    /// ownership set on an assembly reaches every assembly of its
+    /// mechanism, and here it stays with each limb when the body splits.
+    /// Every limb is the server's and the body falls over;
+    /// SetNetworkOwnershipAuto after the joints are back gives it to the
+    /// player again. Before, ownership was kept by the assembly root it was
+    /// set on, so each limb that split off answered the player again.
+    #[test]
+    fn character_given_to_the_server_then_ragdolled_stays_the_servers() {
+        let mut game = with_floor();
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 60);
+        assert_eq!(game.run_luau(Side::Server, RAGDOLL), None);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local player = game:GetService("Players"):GetPlayers()[1]
+            local ch = player.Character
+            assert(ch.UpperTorso:GetNetworkOwner() == player, "not the player's at the start")
+            ch.HumanoidRootPart:SetNetworkOwner(nil)
+            _G.rec = _G.ragdoll(ch, false)
+            _G.push(ch)
+        "#), None);
+        tick(&mut game, 180);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local player = game:GetService("Players"):GetPlayers()[1]
+            local ch = player.Character
+            assert(ch.UpperTorso.AssemblyRootPart ~= ch.HumanoidRootPart, "the limbs are still the root's assembly")
+            for _, name in { "UpperTorso", "Head", "LeftLowerLeg", "RightHand" } do
+                local owner = ch[name]:GetNetworkOwner()
+                assert(owner == nil, name .. " owned by " .. tostring(owner))
+                assert(ch[name]:GetNetworkOwnershipAuto() == false, name .. " still automatic")
+            end
+            local up = ch.UpperTorso.CFrame.UpVector.Y
+            assert(up < 0.6, "the body did not fall over: UpVector.Y " .. up)
+            assert(ch.Head.Position.Y < _G.rec.standing, "head " .. ch.Head.Position.Y .. " above the standing root " .. _G.rec.standing)
+            _G.unragdoll(ch, _G.rec)
+            ch.HumanoidRootPart:SetNetworkOwnershipAuto()
+            for _, name in { "UpperTorso", "Head", "LeftLowerLeg" } do
+                assert(ch[name]:GetNetworkOwner() == player, name .. " not the player's after SetNetworkOwnershipAuto")
+            end
+            assert(ch.UpperTorso.AssemblyRootPart == ch.HumanoidRootPart, "the joints did not rejoin the body")
+        "#), None);
+        tick(&mut game, 60);
+        let ch = game.play.as_ref().unwrap().character.as_ref().unwrap();
+        assert!(ch.loose.parts.is_empty(), "limbs still loose after the joints came back");
+    }
+
+    /// The ragdoll component's order: joints off and the root anchored for a
+    /// frame, then unanchored and given to the server, then pushed. In
+    /// rustudio the disabled joints still held the limbs to the root, the
+    /// body stood upright and UpperTorso stayed the player's.
+    #[test]
+    fn ragdolled_character_is_server_owned_and_falls() {
+        let mut game = with_floor();
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 60);
+        assert_eq!(game.run_luau(Side::Server, RAGDOLL), None);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            _G.rec = _G.ragdoll(game:GetService("Players"):GetPlayers()[1].Character, true)
+        "#), None);
+        tick(&mut game, 1);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local ch = game:GetService("Players"):GetPlayers()[1].Character
+            ch.HumanoidRootPart.Anchored = false
+            ch.HumanoidRootPart:SetNetworkOwner(nil)
+            _G.push(ch)
+        "#), None);
+        tick(&mut game, 180);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local ch = game:GetService("Players"):GetPlayers()[1].Character
+            for _, name in { "UpperTorso", "Head", "LeftLowerLeg", "RightHand" } do
+                local owner = ch[name]:GetNetworkOwner()
+                assert(owner == nil, name .. " owned by " .. tostring(owner))
+            end
+            local up = ch.UpperTorso.CFrame.UpVector.Y
+            assert(up < 0.6, "the body did not fall over: UpVector.Y " .. up)
         "#), None);
     }
 
