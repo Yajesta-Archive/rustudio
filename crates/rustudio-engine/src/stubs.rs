@@ -247,3 +247,33 @@ pub fn unimplemented_call(lua: &Lua, this: Ref, class: &str, name: &str) -> mlua
     crate::lua_bridge::gap(lua, "call-unimplemented", class, name);
     Err(rt_err(format!("{name} is not implemented in rustudio yet")))
 }
+
+#[cfg(test)]
+mod tests {
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+
+    use crate::runtime::{RunMode, Runtime, World};
+
+    /// What a script reads from GuiService's ScreenshotHud: Roblox documents
+    /// both capture flags as true (create.roblox.com, ScreenshotHud), where
+    /// the stub's typed empty value is false.
+    #[test]
+    fn scripts_read_screenshot_hud_capture_flags_as_true() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let gs = d.find_child(root, "GuiService").unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new("GuiService").with_name("GuiService")));
+        d.dom.insert(gs, InstanceBuilder::new("ScreenshotHud").with_name("ScreenshotHud"));
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let src = r#"local h = game:GetService("GuiService"):FindFirstChild("ScreenshotHud")
+print(h.HideCoreGuiForCaptures, h.HidePlayerGuiForCaptures)"#;
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", src.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t).collect();
+        assert!(out.iter().any(|l| l.starts_with("true true")), "{out:?}");
+    }
+}
