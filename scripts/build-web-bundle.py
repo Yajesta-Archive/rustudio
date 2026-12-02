@@ -157,7 +157,7 @@ def fetch_studio_content(dest: pathlib.Path, classic_oof_path: pathlib.Path) -> 
             target_root = partial / sub
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
                 for info in zf.infolist():
-                    if info.is_dir():
+                    if info.is_dir() or info.filename.endswith("\\"):
                         continue
                     _safe_extract_file(target_root, info.filename, zf.read(info))
 
@@ -167,7 +167,7 @@ def fetch_studio_content(dest: pathlib.Path, classic_oof_path: pathlib.Path) -> 
         with zipfile.ZipFile(io.BytesIO(_http_get(lp_url))) as zf:
             lp_root = partial / "ExtraContent/LuaPackages"
             for info in zf.infolist():
-                if info.is_dir():
+                if info.is_dir() or info.filename.endswith("\\"):
                     continue
                 low = info.filename.lower()
                 if low.endswith(LUA_PKG_EXTS) or low.endswith("buildericons.json"):
