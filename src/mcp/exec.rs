@@ -57,6 +57,49 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Base64 back to bytes (standard alphabet, padded; whitespace such as line
+/// breaks is skipped).
+pub fn unbase64(text: &str) -> R<Vec<u8>> {
+    let bad = || "data isn't base64 (standard alphabet, padded)".to_string();
+    let v = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let s: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if s.len() % 4 != 0 {
+        return Err(bad());
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    for (i, c) in s.chunks(4).enumerate() {
+        let pad = c.iter().rev().take_while(|&&b| b == b'=').count();
+        if pad > 2 || (pad > 0 && (i + 1) * 4 != s.len()) {
+            return Err(bad());
+        }
+        let mut n = 0u32;
+        for &b in &c[..4 - pad] {
+            n = n << 6 | v(b).ok_or_else(bad)?;
+        }
+        n <<= 6 * pad as u32;
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+    }
+    Ok(out)
+}
+
+/// Whether a file name saves as XML (.rbxlx / .rbxmx) or binary.
+fn save_format(name: &str) -> R<bool> {
+    match Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "rbxl" | "rbxm" => Ok(false),
+        "rbxlx" | "rbxmx" => Ok(true),
+        _ => Err("must end in .rbxl or .rbxlx (.rbxm / .rbxmx for a model)".into()),
+    }
+}
+
 fn class_exists(class: &str) -> bool {
     rustudio_core::doc::db().classes.contains_key(class)
 }
@@ -113,11 +156,9 @@ impl Editor {
             "stop" => self.mcp_stop(),
             "send_input" => self.mcp_send_input(a),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
-            #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
             "open_roblox_place" => self.mcp_open_roblox(a),
             "join_team_create" => self.mcp_join(a),
-            #[cfg(not(target_arch = "wasm32"))]
             "save_place" => self.mcp_save_place(a).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "upload_asset" => self.mcp_upload_asset(a),
@@ -844,8 +885,27 @@ impl Editor {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_open_place(&mut self, a: &J) -> R<Step> {
+        if let Some(data) = s(a, "data") {
+            let name = req(a, "name")?;
+            let doc = rustudio_core::doc::Document::from_file_bytes(&unbase64(data)?, name).map_err(|e| format!("{name}: {e}"))?;
+            self.mcp_may_replace(a)?;
+            if self.game.play.is_some() {
+                self.stop_play();
+            }
+            let n = doc.dom.descendants().count();
+            self.set_document(doc);
+            self.info(format!("Opened {name} ({n} instances, sent over MCP)"));
+            return Ok(Step::Done(self.mcp_session_info()));
+        }
+        #[cfg(target_arch = "wasm32")]
+        return Err("Rustudio Web has no files: send the file's bytes as data (base64) with its name".into());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.mcp_open_file(a)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_open_file(&mut self, a: &J) -> R<Step> {
         let file = path_arg(a, "file")?;
         if !file.exists() {
             return Err(format!("{} doesn't exist", file.display()));
@@ -889,18 +949,44 @@ impl Editor {
         Ok(Step::Wait(Op::Load { live: true, frames: 0 }, Duration::from_secs(180)))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_save_place(&mut self, a: &J) -> R<ToolResult> {
-        let file = path_arg(a, "file")?;
         if self.game.play.is_some() {
             return Err("Play is running: stop first (the edit DataModel is put away while Play runs)".into());
         }
-        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        let xml = match ext.as_str() {
-            "rbxl" | "rbxm" => false,
-            "rbxlx" | "rbxmx" => true,
-            _ => return Err("file must end in .rbxl or .rbxlx (.rbxm / .rbxmx for a model)".into()),
+        if a.get("file").is_none() {
+            return self.mcp_save_bytes(a);
+        }
+        #[cfg(target_arch = "wasm32")]
+        return Err("Rustudio Web has no files: leave out file and the reply carries the bytes (name picks the format)".into());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.mcp_save_file(a)
+    }
+
+    /// The place's bytes in the reply (an embedded resource, base64), for a
+    /// client with no shared file system: the web, or a remote agent.
+    fn mcp_save_bytes(&self, a: &J) -> R<ToolResult> {
+        use rustudio_core::doc::DocKind;
+        let doc = &self.game.doc;
+        let name = match s(a, "name") {
+            Some(n) => n.to_string(),
+            None if save_format(&doc.title).is_ok() => doc.title.clone(),
+            None if doc.kind == DocKind::Model => "model.rbxm".into(),
+            None => "place.rbxl".into(),
         };
+        let bytes = doc.encode_all(save_format(&name).map_err(|e| format!("name {e}"))?)?;
+        Ok(ToolResult {
+            content: vec![
+                json!({ "type": "text", "text": format!("{name}: {} bytes, {} instances, base64 in the resource that follows; the window's place is unchanged", bytes.len(), doc.dom.descendants().count()) }),
+                json!({ "type": "resource", "resource": { "uri": format!("rustudio://save/{name}"), "mimeType": "application/octet-stream", "blob": base64(&bytes) } }),
+            ],
+            is_error: false,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_save_file(&mut self, a: &J) -> R<ToolResult> {
+        let file = path_arg(a, "file")?;
+        let xml = save_format(&file.to_string_lossy()).map_err(|e| format!("file {e}"))?;
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
@@ -1851,6 +1937,41 @@ fn parse_asset_type(s: &str) -> R<(&'static str, crate::asset_manager::AssetKind
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn unbase64_reverses_base64() {
+        for b in [&b""[..], b"f", b"fo", b"foo", b"foobar", &[0, 255, 128, 7]] {
+            assert_eq!(super::unbase64(&super::base64(b)).unwrap(), b);
+        }
+        assert_eq!(super::unbase64("Zm9v\nYmFy").unwrap(), b"foobar");
+        assert!(super::unbase64("Zm9").is_err());
+        assert!(super::unbase64("Zg==Zg==").is_err());
+        assert!(super::unbase64("Z!==").is_err());
+    }
+
+    #[test]
+    fn a_place_saved_as_bytes_opens_from_them() {
+        let done = |s: super::Step| match s {
+            super::Step::Done(r) => r,
+            _ => panic!("expected a finished call"),
+        };
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        assert!(!done(ed.mcp_call("create_instance", &json!({"parent": "Workspace", "class": "Part", "name": "Marker"}))).is_error);
+        let saved = done(ed.mcp_call("save_place", &json!({"name": "round.rbxlx"})));
+        assert!(!saved.is_error, "{}", saved.summary());
+        let blob = saved.content[1]["resource"]["blob"].as_str().unwrap().to_string();
+        assert!(super::unbase64(&blob).unwrap().starts_with(b"<roblox"));
+        assert!(!done(ed.mcp_call("delete_instances", &json!({"paths": ["Workspace.Marker"]}))).is_error);
+        let refused = done(ed.mcp_call("open_place", &json!({"data": blob, "name": "round.rbxlx"})));
+        assert!(refused.is_error, "unsaved changes must not be dropped");
+        let opened = done(ed.mcp_call("open_place", &json!({"data": blob, "name": "round.rbxlx", "discard_changes": true})));
+        assert!(!opened.is_error, "{}", opened.summary());
+        assert_eq!(ed.game.doc.title, "round.rbxlx");
+        assert!(super::tree::resolve(&ed.game.doc, "Workspace.Marker").is_ok());
+        assert!(done(ed.mcp_call("open_place", &json!({"data": "Zm9v", "name": "x.txt", "discard_changes": true}))).is_error);
+    }
 
     #[test]
     fn base64_matches_the_standard() {
