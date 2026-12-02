@@ -446,12 +446,7 @@ impl Editor {
         if self.pending_user_shot.is_none() {
             return;
         }
-        let shot = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
+        let shot = crate::app::tagged_screenshot(ctx, crate::app::ShotTag::User);
         if let (Some(image), Some(path)) = (shot, self.pending_user_shot.clone()) {
             self.pending_user_shot = None;
             match crate::app::save_png(&image, &path) {

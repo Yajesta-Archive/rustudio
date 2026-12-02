@@ -771,7 +771,7 @@ impl Editor {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 self.pending_user_shot = Some(dir.join(format!("rustudio-{secs}.png")));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                crate::app::request_screenshot(ctx, crate::app::ShotTag::User);
             }
             "mute" => {
                 let on = !rustudio_engine::audio::muted();
