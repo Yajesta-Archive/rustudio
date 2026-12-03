@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { attachUdpRelay } from "./tc-udp-relay.mjs";
 import { createMcpRelay } from "./mcp-relay.mjs";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const ROOT = path.resolve(process.env.SERVE_ROOT || path.join(path.dirname(fileURLToPath(import.meta.url)), ".."));
 const DIST = path.resolve(process.env.DIST_DIR || path.join(ROOT, "dist"));
 const STUDIO_PACKS_DIRS = [
   process.env.STUDIO_PACKS_DIR ? path.resolve(process.env.STUDIO_PACKS_DIR) : null,
